@@ -99,7 +99,7 @@ jobs:
 
       - name: Install Nix (flake lock check)
         if: matrix.shard == 1 && steps.flake.outputs.run == 'true'
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - name: Verify flake.lock resolves
         if: matrix.shard == 1 && steps.flake.outputs.run == 'true'
@@ -361,7 +361,7 @@ jobs:
       # retries visibly. It does not run doctests and cannot list
       # `harness = false` binaries, which are run explicitly just below.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.145
 
@@ -858,7 +858,7 @@ jobs:
       # real-process group) plus explicit doctests and the two harness=false
       # platform entry points that nextest cannot list.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.145
 
@@ -1071,7 +1071,7 @@ jobs:
       # real-process group) plus explicit doctests and the two harness=false
       # platform entry points that nextest cannot list.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.145
 
@@ -1465,7 +1465,7 @@ jobs:
       # harness=false platform entry points run explicitly since nextest
       # covers neither.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.145
 
@@ -1582,12 +1582,12 @@ jobs:
           toolchain: ${{ steps.rust-channel.outputs.channel }}
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.20.2
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit@0.22.2
 
@@ -1723,7 +1723,7 @@ jobs:
       # harness=false platform entry points run explicitly since nextest
       # covers neither. `shell: bash` keeps the git-bash environment.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.145
 

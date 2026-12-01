@@ -69,7 +69,7 @@ sha2 = "0.11.0"
 # is new and buys nothing here; re-evaluate on a dated ADR-0004 revision.
 ed25519-dalek = "3"
 rustix = { version = "1.1.4", default-features = false }
-nix = { version = "0.31.3", default-features = false }
+nix = { version = "0.32.0", default-features = false }
 # bitty#2830: safe `SIGUSR1` registration for the built-in hang capture. The
 # crate is the audited safe wrapper over `sigaction`; Core stays
 # `#![forbid(unsafe_code)]`. `flag` is always available, and the channel/

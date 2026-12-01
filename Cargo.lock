@@ -231,7 +231,7 @@ dependencies = [
  "bitty-winjob",
  "getrandom 0.4.3",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "serde_json",
  "sha2",
  "subtle",
@@ -247,7 +247,7 @@ dependencies = [
  "bitty-ipc",
  "bitty-plugin-host",
  "bitty-pty",
- "nix 0.31.3",
+ "nix 0.31.4",
  "rustix 1.1.6",
 ]
 
@@ -276,7 +276,7 @@ dependencies = [
  "bitty-ipc-api",
  "bitty-ipc-winpipe",
  "getrandom 0.4.3",
- "nix 0.31.3",
+ "nix 0.31.4",
  "rustix 1.1.6",
 ]
 
@@ -357,7 +357,7 @@ version = "0.0.48"
 dependencies = [
  "arboard",
  "clipboard-win",
- "nix 0.31.3",
+ "nix 0.32.0",
  "png",
  "raw-window-handle",
  "winit",
@@ -387,7 +387,7 @@ dependencies = [
  "bitty-test-support",
  "bitty-winjob",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "portable-pty",
  "rustix 1.1.6",
 ]
@@ -454,7 +454,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rustix 1.1.6",
  "rustls",
  "winapi-util",
@@ -514,7 +514,7 @@ dependencies = [
  "bitty-vt",
  "bitty-winjob",
  "embed-resource",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pollster",
  "rustix 1.1.6",
  "sha2",
@@ -1396,13 +1396,13 @@ dependencies = [
 
 [[package]]
 name = "harfrust"
-version = "0.15.0"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "865dcc4105d51c323d8fedbb2d75b5e9c8ecddf5613f74c82f851d0afbc97114"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "read-fonts 0.46.0",
+ "read-fonts 0.47.0",
  "smallvec",
  "yoke",
 ]
@@ -1841,9 +1841,22 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases 0.2.2",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -2373,9 +2386,9 @@ dependencies = [
 
 [[package]]
 name = "pollster"
-version = "1.0.1"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "portable-atomic"
@@ -2600,9 +2613,9 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
-version = "0.46.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",

@@ -2886,6 +2886,32 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
 
     #[test]
     fn windows_which_in_resolves_via_pathext_and_skips_extensionless() {
+        // Case-insensitive filesystems (NTFS, APFS) match `scoop.CMD` against
+        // on-disk `scoop.cmd` and echo the probed extension casing back, while
+        // case-sensitive filesystems (ext4, btrfs) fall back to lowercase.
+        fn assert_win_match(actual: Option<PathBuf>, expected: &Path) {
+            let actual = actual.expect("expected matching Windows executable");
+            assert_eq!(
+                actual.parent(),
+                expected.parent(),
+                "expected parent {:?}, got {:?}",
+                expected.parent(),
+                actual.parent()
+            );
+            let actual_name = actual
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("actual file name");
+            let expected_name = expected
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("expected file name");
+            assert!(
+                actual_name.eq_ignore_ascii_case(expected_name),
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+
         let scratch = Scratch::new("win-pathext");
         let shims = scratch.join("shims");
         std::fs::create_dir_all(&shims).expect("shims dir");
@@ -2901,45 +2927,45 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
         // Coexistence of extensionless `scoop` and `scoop.cmd`: resolves `scoop.cmd`.
         let scoop_cmd = shims.join("scoop.cmd");
         std::fs::write(&scoop_cmd, b"@echo off\r\n").expect("write scoop.cmd");
-        assert_eq!(
+        assert_win_match(
             which_in_platform("scoop", std::slice::from_ref(&shims), None, true),
-            Some(scoop_cmd.clone())
+            &scoop_cmd,
         );
 
         // Explicit PATHEXT order is honored (`.CMD` before `.EXE`, bare names allowed).
         let scoop_exe = shims.join("scoop.exe");
         std::fs::write(&scoop_exe, b"exe").expect("write scoop.exe");
-        assert_eq!(
+        assert_win_match(
             which_in_platform("scoop", std::slice::from_ref(&shims), None, true),
-            Some(scoop_exe.clone())
+            &scoop_exe,
         );
-        assert_eq!(
+        assert_win_match(
             which_in_platform(
                 "scoop",
                 std::slice::from_ref(&shims),
                 Some(" ; cmd ; exe ; "),
-                true
+                true,
             ),
-            Some(scoop_cmd.clone())
+            &scoop_cmd,
         );
 
         // Bare dot entries (`"."`, `" . "`, `".."`) are ignored so `scoop.`
         // never normalizes to extensionless `scoop` on NTFS.
         assert_eq!(parse_pathext(Some(".; . ;..")), parse_pathext(None));
-        assert_eq!(
+        assert_win_match(
             which_in_platform(
                 "scoop",
                 std::slice::from_ref(&shims),
                 Some(".; . ;.."),
-                true
+                true,
             ),
-            Some(scoop_exe.clone())
+            &scoop_exe,
         );
 
         // Empty/delimiter-only PATHEXT falls back to default `.COM;.EXE;.BAT;.CMD`.
-        assert_eq!(
+        assert_win_match(
             which_in_platform("scoop", std::slice::from_ref(&shims), Some(";;;"), true),
-            Some(scoop_exe)
+            &scoop_exe,
         );
 
         // Existing non-PATHEXT extension is preserved (appended, never replaced).
@@ -2947,9 +2973,9 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
         let dotted_appended = shims.join("my.tool.cmd");
         std::fs::write(&dotted_replaced, b"@echo off\r\n").expect("write my.cmd");
         std::fs::write(&dotted_appended, b"@echo off\r\n").expect("write my.tool.cmd");
-        assert_eq!(
+        assert_win_match(
             which_in_platform("my.tool", std::slice::from_ref(&shims), Some(".CMD"), true),
-            Some(dotted_appended)
+            &dotted_appended,
         );
 
         // Passing an explicit PATHEXT extension matches directly.

@@ -1187,9 +1187,21 @@ pub fn check_pty(platform: RemediationPlatform, available: bool, detail: &str) -
 
 /// Terminfo entry for `$TERM`. Missing entry is a compatibility failure
 /// (exit 5); a non-`bitty` TERM with a valid entry is a warn; an unprobable
-/// setup (no TERM or no `infocmp`) is a warn with a hint.
+/// setup (no TERM or no `infocmp`) is a warn with a hint. Windows ConPTY does
+/// not use `$TERM` / terminfo, so it passes directly.
 #[must_use]
-pub fn check_terminfo(term: Option<&str>, entry_found: Option<bool>) -> DoctorCheck {
+pub fn check_terminfo(
+    probe_platform: ProbePlatform,
+    term: Option<&str>,
+    entry_found: Option<bool>,
+) -> DoctorCheck {
+    if probe_platform == ProbePlatform::Windows {
+        return DoctorCheck::pass(
+            "terminfo",
+            "Terminfo entry",
+            "not used on Windows (ConPTY)".to_string(),
+        );
+    }
     let term = term.map(str::trim).filter(|s| !s.is_empty());
     match (term, entry_found) {
         (None, _) => DoctorCheck::warn(
@@ -1594,7 +1606,11 @@ pub fn assemble_report(inputs: &DoctorInputs) -> DoctorReport {
         inputs.probe_platform.gpu(&inputs.gpu),
         check_clipboard(inputs.probe_platform, &clipboard_refs),
         check_pty(inputs.platform, inputs.pty_available, &inputs.pty_detail),
-        check_terminfo(inputs.term.as_deref(), inputs.terminfo_found),
+        check_terminfo(
+            inputs.probe_platform,
+            inputs.term.as_deref(),
+            inputs.terminfo_found,
+        ),
         check_shell(
             inputs.probe_platform,
             inputs.shell.as_deref(),
@@ -3404,18 +3420,22 @@ fn collect_doctor_inputs(args: &Args) -> DoctorInputs {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let terminfo_found = match term.as_deref() {
-        None => None,
-        Some(name) => {
-            // `infocmp` only searches the system database plus TERMINFO /
-            // ~/.terminfo; an entry installed by `--fix` into the user
-            // database is still present evidence for this check.
-            let installed = RepairEnv::from_process()
-                .terminfo_dir()
-                .is_some_and(|dir| terminfo_entry_installed(&dir, name));
-            match probe_terminfo(name) {
-                Some(false) if installed => Some(true),
-                other => other,
+    let terminfo_found = if probe_platform == ProbePlatform::Windows {
+        None
+    } else {
+        match term.as_deref() {
+            None => None,
+            Some(name) => {
+                // `infocmp` only searches the system database plus TERMINFO /
+                // ~/.terminfo; an entry installed by `--fix` into the user
+                // database is still present evidence for this check.
+                let installed = RepairEnv::from_process()
+                    .terminfo_dir()
+                    .is_some_and(|dir| terminfo_entry_installed(&dir, name));
+                match probe_terminfo(name) {
+                    Some(false) if installed => Some(true),
+                    other => other,
+                }
             }
         }
     };
@@ -4472,19 +4492,22 @@ mod tests {
     #[test]
     fn terminfo_matrix() {
         assert_eq!(
-            check_terminfo(Some("bitty"), Some(true)).status,
+            check_terminfo(ProbePlatform::Linux, Some("bitty"), Some(true)).status,
             DoctorStatus::Pass
         );
         assert_eq!(
-            check_terminfo(Some("xterm-256color"), Some(true)).status,
+            check_terminfo(ProbePlatform::Linux, Some("xterm-256color"), Some(true)).status,
             DoctorStatus::Warn
         );
-        let missing = check_terminfo(Some("bitty"), Some(false));
+        let missing = check_terminfo(ProbePlatform::Linux, Some("bitty"), Some(false));
         assert_eq!(missing.status, DoctorStatus::Fail);
         assert_eq!(missing.code, EXIT_COMPAT);
-        assert_eq!(check_terminfo(None, None).status, DoctorStatus::Warn);
         assert_eq!(
-            check_terminfo(Some("bitty"), None).status,
+            check_terminfo(ProbePlatform::Linux, None, None).status,
+            DoctorStatus::Warn
+        );
+        assert_eq!(
+            check_terminfo(ProbePlatform::Linux, Some("bitty"), None).status,
             DoctorStatus::Warn
         );
     }
@@ -4754,6 +4777,15 @@ mod tests {
             fonts.detail
         );
 
+        let terminfo = check_terminfo(ProbePlatform::Windows, None, None);
+        assert_eq!(terminfo.status, DoctorStatus::Pass);
+        assert!(terminfo.hint.is_empty(), "{}", terminfo.hint);
+        assert!(
+            !terminfo.detail.contains("TERM unset") && !terminfo.detail.contains("infocmp"),
+            "{}",
+            terminfo.detail
+        );
+
         // Unix keeps the advisory warns.
         assert_eq!(
             check_clipboard(ProbePlatform::Linux, &[]).status,
@@ -4761,6 +4793,10 @@ mod tests {
         );
         assert_eq!(
             check_shell(ProbePlatform::Linux, None, false, false).status,
+            DoctorStatus::Warn
+        );
+        assert_eq!(
+            check_terminfo(ProbePlatform::Linux, None, None).status,
             DoctorStatus::Warn
         );
         assert_eq!(

@@ -60,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -306,12 +307,28 @@ impl Channel {
     }
 
     /// Fixed argv for the user-scoped delegated channels (`--yes` only).
-    fn delegated_argv(self, helper: Option<&str>) -> Option<Vec<String>> {
+    ///
+    /// On Windows, when `scoop` resolves to a concrete shim path (e.g.
+    /// `scoop.cmd`), pass it directly as `argv[0]` rather than wrapping it in
+    /// `%COMSPEC%` / `cmd.exe`, so Rust's `std::process::Command` applies its
+    /// batch-file escaping (`make_bat_command_line`) and resolves `cmd.exe`
+    /// from the system directory.
+    fn delegated_argv(
+        self,
+        helper: Option<&str>,
+        tool_path: Option<&Path>,
+    ) -> Option<Vec<OsString>> {
         match self {
             Self::Homebrew => Some(vec!["brew".into(), "upgrade".into(), "bitty".into()]),
-            Self::Scoop => Some(vec!["scoop".into(), "update".into(), "bitty".into()]),
+            Self::Scoop => {
+                let program = tool_path.map_or_else(
+                    || OsString::from("scoop"),
+                    |path| path.as_os_str().to_os_string(),
+                );
+                Some(vec![program, "update".into(), "bitty".into()])
+            }
             Self::Aur => Some(vec![
-                helper.unwrap_or("yay").to_string(),
+                OsString::from(helper.unwrap_or("yay")),
                 "-S".into(),
                 "--noconfirm".into(),
                 "bitty".into(),
@@ -390,7 +407,7 @@ impl Probe<'_> {
 
     /// First executable named `tool` on the probe's `PATH`.
     fn which(&self, tool: &str) -> Option<PathBuf> {
-        which_in(tool, &self.path_dirs)
+        which_in(tool, &self.path_dirs, self.env_value("PATHEXT").as_deref())
     }
 }
 
@@ -399,22 +416,143 @@ fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// `PATH` search: first regular executable file named `tool`.
-fn which_in(tool: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    let names: Vec<String> = if cfg!(windows) {
-        vec![format!("{tool}.exe"), tool.to_string()]
+/// Default Windows `PATHEXT` list used when the variable is unset or empty.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// Extensions directly spawnable by `std::process::Command::new` on Windows
+/// (`.bat`/`.cmd` go through stdlib `make_bat_command_line` escaping since Rust
+/// 1.77.2; interpreter-only scripts such as `.ps1`, `.vbs`, `.js`, and `.py`
+/// cannot be spawned directly via `CreateProcessW`).
+const WINDOWS_DIRECT_SPAWN_EXTS: &[&str] = &["com", "exe", "bat", "cmd"];
+
+/// Returns `true` when `ext` (with or without a single leading `.`) is
+/// directly spawnable by `std::process::Command::new` on Windows.
+fn is_windows_direct_spawn_ext(ext: &str) -> bool {
+    let bare = ext.strip_prefix('.').unwrap_or(ext);
+    WINDOWS_DIRECT_SPAWN_EXTS
+        .iter()
+        .any(|allowed| bare.eq_ignore_ascii_case(allowed))
+}
+
+/// Parses a semicolon-separated `PATHEXT` value into candidate extensions.
+fn parse_pathext(pathext: Option<&str>) -> Vec<String> {
+    let raw = pathext
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    let extensions: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.trim_start_matches('.').is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_string()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect();
+    if extensions.is_empty() {
+        DEFAULT_PATHEXT.split(';').map(str::to_string).collect()
     } else {
-        vec![tool.to_string()]
-    };
-    for dir in dirs {
-        for name in &names {
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+        extensions
+    }
+}
+
+/// Returns `true` when `tool` already ends with one of the `PATHEXT` entries
+/// (case-insensitive).
+fn has_pathext(tool: &str, extensions: &[String]) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    extensions
+        .iter()
+        .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()))
+}
+
+/// Candidate lookup in one directory using Windows `PATHEXT` semantics.
+///
+/// Appends each `PATHEXT` extension rather than replacing an existing one,
+/// never selects an extensionless file when `PATHEXT` applies, and skips
+/// interpreter-only script extensions that `Command::new` cannot spawn
+/// directly. Also checks the ASCII-lowercased extension when the exact casing
+/// misses so uppercase `PATHEXT` defaults match lowercase shims (e.g.
+/// `scoop.cmd`) on case-sensitive filesystems during tests, and falls back to
+/// `{tool}.exe` when `PATHEXT` omits `.EXE` (matching Windows `CreateProcessW`
+/// / `SearchPathW`).
+fn find_windows_candidate(dir: &Path, tool: &str, extensions: &[String]) -> Option<PathBuf> {
+    if has_pathext(tool, extensions)
+        && Path::new(tool)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(is_windows_direct_spawn_ext)
+    {
+        let candidate = dir.join(tool);
+        if is_regular_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for ext in extensions {
+        if !is_windows_direct_spawn_ext(ext) {
+            continue;
+        }
+        let candidate = dir.join(format!("{tool}{ext}"));
+        if is_regular_file(&candidate) {
+            return Some(candidate);
+        }
+        let lower_ext = ext.to_ascii_lowercase();
+        if lower_ext != *ext {
+            let lower_candidate = dir.join(format!("{tool}{lower_ext}"));
+            if is_regular_file(&lower_candidate) {
+                return Some(lower_candidate);
             }
         }
     }
+    // Windows `CreateProcessW` / `SearchPathW` always try `.exe` even when
+    // `%PATHEXT%` omits `.EXE`, without ever selecting an extensionless file.
+    if !extensions.iter().any(|ext| {
+        ext.strip_prefix('.')
+            .unwrap_or(ext)
+            .eq_ignore_ascii_case("exe")
+    }) {
+        let exe_candidate = dir.join(format!("{tool}.exe"));
+        if is_regular_file(&exe_candidate) {
+            return Some(exe_candidate);
+        }
+    }
     None
+}
+
+/// `PATH` search: first regular executable file named `tool`.
+fn which_in(tool: &str, dirs: &[PathBuf], pathext: Option<&str>) -> Option<PathBuf> {
+    which_in_platform(tool, dirs, pathext, cfg!(windows))
+}
+
+/// Platform-parameterized `PATH` search so Windows `PATHEXT` rules are
+/// directly testable on every OS.
+fn which_in_platform(
+    tool: &str,
+    dirs: &[PathBuf],
+    pathext: Option<&str>,
+    windows: bool,
+) -> Option<PathBuf> {
+    if windows {
+        let extensions = parse_pathext(pathext);
+        for dir in dirs {
+            if let Some(found) = find_windows_candidate(dir, tool, &extensions) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    for dir in dirs {
+        let candidate = dir.join(tool);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1742,7 +1880,7 @@ fn run(args: &Args, probe: &Probe<'_>) -> Outcome {
     // owns the version, and a system-owned install must refuse before any
     // network access. `--check` is the read-only version comparison.
     if !detection.channel.is_self_managed() {
-        return delegate(&detection, dry_run, yes);
+        return delegate(probe, &detection, dry_run, yes);
     }
     let tag = fetch_latest_tag(probe, &base)?;
     let running = running_semver()?;
@@ -1928,7 +2066,7 @@ fn self_update(
 
 /// Delegated channels: print the exact command; execute user-scoped ones only
 /// with `--yes`; never execute a system-owned one.
-fn delegate(detection: &Detection, dry_run: bool, yes: bool) -> Outcome {
+fn delegate(probe: &Probe<'_>, detection: &Detection, dry_run: bool, yes: bool) -> Outcome {
     let channel = detection.channel;
     let command = channel
         .delegated_command(detection.helper.as_deref())
@@ -1954,8 +2092,13 @@ fn delegate(detection: &Detection, dry_run: bool, yes: bool) -> Outcome {
         println!("not executed: pass --yes to run `{command}`");
         return Ok(EXIT_OK);
     }
+    let tool_path = if cfg!(windows) && channel == Channel::Scoop {
+        probe.which("scoop")
+    } else {
+        None
+    };
     let argv = channel
-        .delegated_argv(detection.helper.as_deref())
+        .delegated_argv(detection.helper.as_deref(), tool_path.as_deref())
         .ok_or_else(|| {
             Failure::new(
                 EXIT_GENERIC,
@@ -1966,7 +2109,10 @@ fn delegate(detection: &Detection, dry_run: bool, yes: bool) -> Outcome {
         .args(&argv[1..])
         .status()
         .map_err(|error| {
-            Failure::new(EXIT_GENERIC, format!("cannot run `{}`: {error}", argv[0]))
+            Failure::new(
+                EXIT_GENERIC,
+                format!("cannot run `{}`: {error}", argv[0].to_string_lossy()),
+            )
         })?;
     if status.success() {
         println!("{command} completed");
@@ -2070,12 +2216,10 @@ mod tests {
     use std::collections::HashMap;
 
     /// Self-removing scratch directory.
-    #[cfg(unix)]
     struct Scratch {
         path: PathBuf,
     }
 
-    #[cfg(unix)]
     impl Scratch {
         fn new(tag: &str) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -2094,7 +2238,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
@@ -2776,6 +2919,181 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
                 .file_type()
                 .is_symlink(),
             "the symlink must still be there"
+        );
+    }
+
+    #[test]
+    fn windows_which_in_resolves_via_pathext_and_skips_extensionless() {
+        // Case-insensitive filesystems (NTFS, APFS) match `scoop.CMD` against
+        // on-disk `scoop.cmd` and echo the probed extension casing back, while
+        // case-sensitive filesystems (ext4, btrfs) fall back to lowercase.
+        fn assert_win_match(actual: Option<PathBuf>, expected: &Path) {
+            let actual = actual.expect("expected matching Windows executable");
+            assert_eq!(
+                actual.parent(),
+                expected.parent(),
+                "expected parent {:?}, got {:?}",
+                expected.parent(),
+                actual.parent()
+            );
+            let actual_name = actual
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("actual file name");
+            let expected_name = expected
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("expected file name");
+            assert!(
+                actual_name.eq_ignore_ascii_case(expected_name),
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+
+        let scratch = Scratch::new("win-pathext");
+        let shims = scratch.join("shims");
+        std::fs::create_dir_all(&shims).expect("shims dir");
+
+        // Extensionless POSIX shim alone must never match under Windows PATHEXT.
+        let posix_scoop = shims.join("scoop");
+        std::fs::write(&posix_scoop, b"#!/bin/sh\nexit 0\n").expect("write posix scoop");
+        assert_eq!(
+            which_in_platform("scoop", std::slice::from_ref(&shims), None, true),
+            None
+        );
+
+        // Coexistence of extensionless `scoop` and `scoop.cmd`: resolves `scoop.cmd`.
+        let scoop_cmd = shims.join("scoop.cmd");
+        std::fs::write(&scoop_cmd, b"@echo off\r\n").expect("write scoop.cmd");
+        assert_win_match(
+            which_in_platform("scoop", std::slice::from_ref(&shims), None, true),
+            &scoop_cmd,
+        );
+
+        // Explicit PATHEXT order is honored (`.CMD` before `.EXE`, bare names allowed).
+        let scoop_exe = shims.join("scoop.exe");
+        std::fs::write(&scoop_exe, b"exe").expect("write scoop.exe");
+        assert_win_match(
+            which_in_platform("scoop", std::slice::from_ref(&shims), None, true),
+            &scoop_exe,
+        );
+        assert_win_match(
+            which_in_platform(
+                "scoop",
+                std::slice::from_ref(&shims),
+                Some(" ; cmd ; exe ; "),
+                true,
+            ),
+            &scoop_cmd,
+        );
+
+        // Bare dot entries (`"."`, `" . "`, `".."`) are ignored so `scoop.`
+        // never normalizes to extensionless `scoop` on NTFS.
+        assert_eq!(parse_pathext(Some(".; . ;..")), parse_pathext(None));
+        assert_win_match(
+            which_in_platform(
+                "scoop",
+                std::slice::from_ref(&shims),
+                Some(".; . ;.."),
+                true,
+            ),
+            &scoop_exe,
+        );
+
+        // Empty/delimiter-only PATHEXT falls back to default `.COM;.EXE;.BAT;.CMD`.
+        assert_win_match(
+            which_in_platform("scoop", std::slice::from_ref(&shims), Some(";;;"), true),
+            &scoop_exe,
+        );
+
+        // Existing non-PATHEXT extension is preserved (appended, never replaced).
+        let dotted_replaced = shims.join("my.cmd");
+        let dotted_appended = shims.join("my.tool.cmd");
+        std::fs::write(&dotted_replaced, b"@echo off\r\n").expect("write my.cmd");
+        std::fs::write(&dotted_appended, b"@echo off\r\n").expect("write my.tool.cmd");
+        assert_win_match(
+            which_in_platform("my.tool", std::slice::from_ref(&shims), Some(".CMD"), true),
+            &dotted_appended,
+        );
+
+        // Passing an explicit PATHEXT extension matches directly.
+        assert_eq!(
+            which_in_platform(
+                "scoop.cmd",
+                std::slice::from_ref(&shims),
+                Some(".EXE;.CMD"),
+                true
+            ),
+            Some(scoop_cmd.clone())
+        );
+
+        // Interpreter-only scripts (e.g. `.ps1`) are skipped in favor of
+        // directly spawnable shims and rejected even when named explicitly.
+        let scoop_ps1 = shims.join("scoop.ps1");
+        std::fs::write(&scoop_ps1, b"Write-Output ok\r\n").expect("write scoop.ps1");
+        assert_win_match(
+            which_in_platform(
+                "scoop",
+                std::slice::from_ref(&shims),
+                Some(".PS1;.CMD"),
+                true,
+            ),
+            &scoop_cmd,
+        );
+        assert_eq!(
+            which_in_platform(
+                "scoop.ps1",
+                std::slice::from_ref(&shims),
+                Some(".PS1;.CMD"),
+                true,
+            ),
+            None
+        );
+
+        let ps1_only = scratch.join("ps1-only");
+        std::fs::create_dir_all(&ps1_only).expect("ps1-only dir");
+        std::fs::write(ps1_only.join("scoop.ps1"), b"Write-Output ok\r\n")
+            .expect("write ps1-only scoop.ps1");
+        assert_eq!(
+            which_in_platform("scoop", std::slice::from_ref(&ps1_only), Some(".PS1"), true),
+            None
+        );
+
+        // `.exe` fallback still applies when `PATHEXT` omits `.EXE`.
+        let exe_only = scratch.join("exe-only");
+        std::fs::create_dir_all(&exe_only).expect("exe-only dir");
+        let fallback_exe = exe_only.join("scoop.exe");
+        std::fs::write(&fallback_exe, b"exe").expect("write fallback scoop.exe");
+        assert_win_match(
+            which_in_platform("scoop", std::slice::from_ref(&exe_only), Some(".CMD"), true),
+            &fallback_exe,
+        );
+    }
+
+    #[test]
+    fn delegated_argv_invokes_resolved_scoop_shim_directly() {
+        let cmd_shim = Path::new("scoop.cmd");
+        assert_eq!(
+            Channel::Scoop.delegated_argv(None, Some(cmd_shim)),
+            Some(vec!["scoop.cmd".into(), "update".into(), "bitty".into()])
+        );
+
+        let bat_shim = Path::new("SCOOP.BAT");
+        assert_eq!(
+            Channel::Scoop.delegated_argv(None, Some(bat_shim)),
+            Some(vec!["SCOOP.BAT".into(), "update".into(), "bitty".into()])
+        );
+
+        let exe_shim = Path::new("scoop.exe");
+        assert_eq!(
+            Channel::Scoop.delegated_argv(None, Some(exe_shim)),
+            Some(vec!["scoop.exe".into(), "update".into(), "bitty".into()])
+        );
+
+        // Unix (no Windows shim override) falls back to bare `scoop`.
+        assert_eq!(
+            Channel::Scoop.delegated_argv(None, None),
+            Some(vec!["scoop".into(), "update".into(), "bitty".into()])
         );
     }
 }

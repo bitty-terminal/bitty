@@ -482,14 +482,24 @@ pub fn check_keymaps(input: &KeymapInput) -> DoctorCheck {
 /// warns (fallback still renders); none present fails generic (headless still
 /// works, hence recoverable `1`, not a category gate). Missing families name
 /// the host platform's own package command (bitty#2974); an unknown platform
-/// names none.
+/// names none. Windows uses native font resolution (reported by `font-chain`),
+/// so a missing `fc-match` passes without warning about fontconfig.
 #[must_use]
 pub fn check_fonts(
+    probe_platform: ProbePlatform,
     platform: RemediationPlatform,
     tool_available: bool,
     families: &[(&str, bool)],
 ) -> DoctorCheck {
     if !tool_available {
+        if probe_platform == ProbePlatform::Windows {
+            return DoctorCheck::pass(
+                "fonts",
+                "Font availability",
+                "native font resolution used on Windows; see font-chain for resolved faces"
+                    .to_string(),
+            );
+        }
         return DoctorCheck::warn(
             "fonts",
             "Font availability",
@@ -1127,9 +1137,17 @@ fn adapter_gpu(adapter: Option<&AdapterProbe>, hint: &str, detail: &str) -> Doct
 }
 
 /// Clipboard backends found on PATH (e.g. `wl-copy`, `xclip`). Empty is a
-/// warn: in-terminal copy still highlights; cross-app sync needs a backend.
+/// warn on Unix: in-terminal copy still highlights; cross-app sync needs a
+/// backend. Windows uses the built-in Win32 clipboard.
 #[must_use]
-pub fn check_clipboard(found: &[&str]) -> DoctorCheck {
+pub fn check_clipboard(probe_platform: ProbePlatform, found: &[&str]) -> DoctorCheck {
+    if probe_platform == ProbePlatform::Windows {
+        return DoctorCheck::pass(
+            "clipboard",
+            "Clipboard backend",
+            "native Win32 clipboard built in".to_string(),
+        );
+    }
     if found.is_empty() {
         DoctorCheck::warn(
             "clipboard",
@@ -1212,10 +1230,43 @@ pub fn check_terminfo(term: Option<&str>, entry_found: Option<bool>) -> DoctorCh
 }
 
 /// Shell integration: `$SHELL` (or the fallback) exists and is executable.
-/// Missing shells are warns: startup falls back to `/bin/sh`.
+/// Missing shells are warns on Unix: startup falls back to `/bin/sh`. Windows
+/// does not require `$SHELL` (startup uses `shell-default`).
 #[must_use]
-pub fn check_shell(shell: Option<&str>, exists: bool, executable: bool) -> DoctorCheck {
+pub fn check_shell(
+    probe_platform: ProbePlatform,
+    shell: Option<&str>,
+    exists: bool,
+    executable: bool,
+) -> DoctorCheck {
     let shell = shell.map(str::trim).filter(|s| !s.is_empty());
+    if probe_platform == ProbePlatform::Windows {
+        return match shell {
+            None => DoctorCheck::pass(
+                "shell",
+                "Shell integration",
+                "SHELL unset (not required on Windows; see shell-default)".to_string(),
+            ),
+            Some(s) if exists && executable => DoctorCheck::pass(
+                "shell",
+                "Shell integration",
+                format!("SHELL={s} executable"),
+            ),
+            Some(s) if exists => DoctorCheck::warn(
+                "shell",
+                "Shell integration",
+                "pick an executable shell or unset SHELL; see shell-default for the startup shell"
+                    .to_string(),
+                format!("SHELL={s} not executable"),
+            ),
+            Some(s) => DoctorCheck::warn(
+                "shell",
+                "Shell integration",
+                format!("install {s} or unset SHELL; see shell-default for the startup shell"),
+                format!("SHELL={s} not found"),
+            ),
+        };
+    }
     match shell {
         None => DoctorCheck::warn(
             "shell",
@@ -1531,15 +1582,21 @@ pub fn assemble_report(inputs: &DoctorInputs) -> DoctorReport {
         check_binary(&inputs.version, inputs.exe_ok, &inputs.exe_detail),
         check_config(&inputs.config),
         check_keymaps(&inputs.keymaps),
-        check_fonts(inputs.platform, inputs.font_tool_available, &family_refs),
+        check_fonts(
+            inputs.probe_platform,
+            inputs.platform,
+            inputs.font_tool_available,
+            &family_refs,
+        ),
         check_font_chain(&inputs.font_chain),
         check_text_stack(&inputs.text_stack),
         inputs.probe_platform.display(&inputs.display),
         inputs.probe_platform.gpu(&inputs.gpu),
-        check_clipboard(&clipboard_refs),
+        check_clipboard(inputs.probe_platform, &clipboard_refs),
         check_pty(inputs.platform, inputs.pty_available, &inputs.pty_detail),
         check_terminfo(inputs.term.as_deref(), inputs.terminfo_found),
         check_shell(
+            inputs.probe_platform,
             inputs.shell.as_deref(),
             inputs.shell_exists,
             inputs.shell_executable,
@@ -2932,9 +2989,23 @@ pub fn run_bounded(prog: &str, args: &[&str], timeout_secs: u64) -> Option<std::
 /// Searches `PATH`-style `path_env` for `name` without spawning a shell.
 ///
 /// Caps: at most 256 directories, each at most 4096 bytes, names at most 128
-/// bytes with no control bytes. Returns the first match.
+/// Default Windows executable extension list used when `PATHEXT` is unset or empty.
+const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// PATH lookup parameterized by Windows semantics and `PATHEXT`.
+///
+/// Pure over injected environment values so Windows `PATHEXT` resolution is
+/// testable on every platform. On Windows, each entry appends every non-empty
+/// extension from `pathext_env` (defaulting to `.COM;.EXE;.BAT;.CMD`) instead
+/// of replacing an existing extension (so `python3.12` probes `python3.12.EXE`
+/// rather than `python3.exe`).
 #[must_use]
-pub fn find_on_path_with(path_env: Option<&str>, name: &str) -> Option<PathBuf> {
+fn find_on_path_with_pathext(
+    path_env: Option<&str>,
+    pathext_env: Option<&str>,
+    name: &str,
+    windows: bool,
+) -> Option<PathBuf> {
     if name.is_empty()
         || name.len() > 128
         || name.contains(|c: char| c.is_control() || c == '/' || c == '\\')
@@ -2942,27 +3013,65 @@ pub fn find_on_path_with(path_env: Option<&str>, name: &str) -> Option<PathBuf> 
         return None;
     }
     let path_env = path_env?;
-    #[cfg(windows)]
-    let separator = ';';
-    #[cfg(not(windows))]
-    let separator = ':';
+    let separator = if windows { ';' } else { ':' };
+    let extensions: Vec<String> = if windows {
+        let parsed: Vec<String> = pathext_env
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty() && *ext != ".")
+            .map(|ext| {
+                if ext.starts_with('.') {
+                    ext.to_string()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect();
+        if parsed.is_empty() {
+            DEFAULT_WINDOWS_PATHEXT
+                .split(';')
+                .map(str::to_string)
+                .collect()
+        } else {
+            parsed
+        }
+    } else {
+        Vec::new()
+    };
     for dir in path_env.split(separator).take(256) {
         if dir.is_empty() || dir.len() > 4096 {
             continue;
         }
-        let candidate = PathBuf::from(dir).join(name);
+        let dir_path = PathBuf::from(dir);
+        let candidate = dir_path.join(name);
         if candidate.is_file() {
             return Some(candidate);
         }
-        #[cfg(windows)]
-        {
-            let exe = candidate.with_extension("exe");
-            if exe.is_file() {
-                return Some(exe);
+        if windows {
+            for ext in &extensions {
+                let mut file_name = String::with_capacity(name.len() + ext.len());
+                file_name.push_str(name);
+                file_name.push_str(ext);
+                let with_ext = dir_path.join(file_name);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
             }
         }
     }
     None
+}
+
+/// bytes with no control bytes. Returns the first match.
+#[must_use]
+pub fn find_on_path_with(path_env: Option<&str>, name: &str) -> Option<PathBuf> {
+    let pathext = if cfg!(windows) {
+        std::env::var("PATHEXT").ok()
+    } else {
+        None
+    };
+    find_on_path_with_pathext(path_env, pathext.as_deref(), name, cfg!(windows))
 }
 
 /// Live PATH lookup for `name`.
@@ -3206,19 +3315,25 @@ fn collect_doctor_inputs(args: &Args) -> DoctorInputs {
         Some(cfg) => FontChainInput::from_probe(&bitty_render::font_defaults::probe_chain(cfg)),
         None => FontChainInput::default(),
     };
-    let font_tool_available = find_on_path("fc-match").is_some();
+    let probe_platform = ProbePlatform::host();
+    let font_tool_available =
+        probe_platform != ProbePlatform::Windows && find_on_path("fc-match").is_some();
     // `fc-match` exits 0 even for unknown names (it returns a fallback), so
     // it can only speak for system families. The embedded symbols face is
     // compiled in, not a system font: its presence and coverage are reported
     // by the `font-chain` row instead.
-    let families: Vec<(String, bool)> = font_chain
-        .into_iter()
-        .filter(|family| family != bitty_render::embedded::EMBEDDED_SYMBOLS_FAMILY)
-        .map(|family| {
-            let present = probe_font(&family).unwrap_or(false);
-            (family, present)
-        })
-        .collect();
+    let families: Vec<(String, bool)> = if probe_platform == ProbePlatform::Windows {
+        Vec::new()
+    } else {
+        font_chain
+            .into_iter()
+            .filter(|family| family != bitty_render::embedded::EMBEDDED_SYMBOLS_FAMILY)
+            .map(|family| {
+                let present = probe_font(&family).unwrap_or(false);
+                (family, present)
+            })
+            .collect()
+    };
     // CTX-1607: report the resolved text stack and, unless the user forced
     // the classic fallback, whether the shaped default can load the
     // configured family on this host. A failed probe is diagnostic only:
@@ -3266,10 +3381,14 @@ fn collect_doctor_inputs(args: &Args) -> DoctorInputs {
     #[cfg(not(any(windows, target_os = "macos")))]
     let adapter = None;
     let gpu = GpuEvidence { dri_cards, adapter };
-    let clipboard_backends: Vec<String> = DOCTOR_CLIPBOARD_CANDIDATES
-        .iter()
-        .filter_map(|name| find_on_path(name).map(|_| (*name).to_string()))
-        .collect();
+    let clipboard_backends: Vec<String> = if probe_platform == ProbePlatform::Windows {
+        Vec::new()
+    } else {
+        DOCTOR_CLIPBOARD_CANDIDATES
+            .iter()
+            .filter_map(|name| find_on_path(name).map(|_| (*name).to_string()))
+            .collect()
+    };
     #[cfg(windows)]
     let (pty_available, pty_detail) = (true, "ConPTY available (Windows)".to_string());
     #[cfg(not(windows))]
@@ -3341,7 +3460,7 @@ fn collect_doctor_inputs(args: &Args) -> DoctorInputs {
         text_stack,
         display,
         gpu,
-        probe_platform: ProbePlatform::host(),
+        probe_platform,
         clipboard_backends,
         // bitty#2974: hints name this host's own package manager; an
         // unrecognised platform yields no package command.
@@ -3838,19 +3957,21 @@ mod tests {
     #[test]
     fn fonts_partial_is_warn_and_none_is_fail() {
         let partial = check_fonts(
+            ProbePlatform::Linux,
             RemediationPlatform::Other,
             true,
             &[("Mono", true), ("Noto Sans Symbols 2", false)],
         );
         assert_eq!(partial.status, DoctorStatus::Warn);
         let none = check_fonts(
+            ProbePlatform::Linux,
             RemediationPlatform::Other,
             true,
             &[("Mono", false), ("Noto Sans Symbols 2", false)],
         );
         assert_eq!(none.status, DoctorStatus::Fail);
         assert_eq!(none.code, EXIT_GENERIC);
-        let no_tool = check_fonts(RemediationPlatform::Other, false, &[]);
+        let no_tool = check_fonts(ProbePlatform::Linux, RemediationPlatform::Other, false, &[]);
         assert_eq!(no_tool.status, DoctorStatus::Warn);
         // The missing-tool warn names the prerequisite, not a font package.
         assert!(no_tool.hint.contains("fontconfig"), "{}", no_tool.hint);
@@ -3918,6 +4039,7 @@ mod tests {
         ];
         for (platform, command) in cases {
             let check = check_fonts(
+                ProbePlatform::Linux,
                 platform,
                 true,
                 &[("JetBrains Mono", false), ("Noto Sans Symbols 2", false)],
@@ -3940,6 +4062,7 @@ mod tests {
     #[test]
     fn fonts_failure_on_an_unknown_platform_names_no_package_command() {
         let check = check_fonts(
+            ProbePlatform::Linux,
             RemediationPlatform::Other,
             true,
             &[("JetBrains Mono", false)],
@@ -3960,6 +4083,7 @@ mod tests {
         }
         // The partial-missing warn row follows the same rule.
         let partial = check_fonts(
+            ProbePlatform::Linux,
             RemediationPlatform::Other,
             true,
             &[("JetBrains Mono", true), ("Noto Sans Symbols 2", false)],
@@ -3971,6 +4095,7 @@ mod tests {
             partial.hint
         );
         let arch = check_fonts(
+            ProbePlatform::Linux,
             RemediationPlatform::Arch,
             true,
             &[("JetBrains Mono", true), ("Noto Sans Symbols 2", false)],
@@ -4563,6 +4688,84 @@ mod tests {
         assert_eq!(
             find_on_path_with(Some("/nonexistent-bitty-dir-xyz"), "sh"),
             None
+        );
+    }
+
+    #[test]
+    fn find_on_path_appends_pathext_without_overwriting_existing_extension() {
+        let dir = scratch_root("pathext");
+        let python_dot_exe = dir.join("python3.12.EXE");
+        let wrong_exe = dir.join("python3.exe");
+        let tool_cmd = dir.join("tool.cmd");
+        let fallback_bat = dir.join("runner.BAT");
+        write_file(&python_dot_exe, "");
+        write_file(&wrong_exe, "");
+        write_file(&tool_cmd, "");
+        write_file(&fallback_bat, "");
+        let path_env = dir.to_string_lossy();
+
+        // Default PATHEXT appends .EXE instead of replacing `.12` with `.exe`.
+        assert_eq!(
+            find_on_path_with_pathext(Some(&path_env), None, "python3.12", true),
+            Some(python_dot_exe)
+        );
+        // Custom PATHEXT finds `.cmd` (and ignores `.bat`/`.com` when absent).
+        assert_eq!(
+            find_on_path_with_pathext(Some(&path_env), Some(".com;.cmd;.bat"), "tool", true),
+            Some(tool_cmd)
+        );
+        // Empty/separator-only PATHEXT falls back to default `.COM;.EXE;.BAT;.CMD`.
+        assert_eq!(
+            find_on_path_with_pathext(Some(&path_env), Some(";;"), "runner", true),
+            Some(fallback_bat)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_skips_linux_only_doctor_warnings() {
+        let clipboard = check_clipboard(ProbePlatform::Windows, &[]);
+        assert_eq!(clipboard.status, DoctorStatus::Pass);
+        assert!(clipboard.hint.is_empty(), "{}", clipboard.hint);
+        assert!(
+            !clipboard.detail.contains("wl-copy")
+                && !clipboard.detail.contains("xclip")
+                && !clipboard.detail.contains("xsel"),
+            "{}",
+            clipboard.detail
+        );
+
+        let shell = check_shell(ProbePlatform::Windows, None, false, false);
+        assert_eq!(shell.status, DoctorStatus::Pass);
+        assert!(shell.hint.is_empty(), "{}", shell.hint);
+        assert!(!shell.detail.contains("/bin/sh"), "{}", shell.detail);
+
+        let fonts = check_fonts(
+            ProbePlatform::Windows,
+            RemediationPlatform::Other,
+            false,
+            &[],
+        );
+        assert_eq!(fonts.status, DoctorStatus::Pass);
+        assert!(fonts.hint.is_empty(), "{}", fonts.hint);
+        assert!(
+            !fonts.detail.contains("fc-match") && !fonts.detail.contains("fontconfig"),
+            "{}",
+            fonts.detail
+        );
+
+        // Unix keeps the advisory warns.
+        assert_eq!(
+            check_clipboard(ProbePlatform::Linux, &[]).status,
+            DoctorStatus::Warn
+        );
+        assert_eq!(
+            check_shell(ProbePlatform::Linux, None, false, false).status,
+            DoctorStatus::Warn
+        );
+        assert_eq!(
+            check_fonts(ProbePlatform::Linux, RemediationPlatform::Other, false, &[]).status,
+            DoctorStatus::Warn
         );
     }
 

@@ -7046,7 +7046,7 @@ fn config_usage_names_verbs() {
 }
 
 #[test]
-fn resolve_editor_prefers_visual_then_editor_then_vi() {
+fn resolve_editor_prefers_visual_then_editor_then_platform_default() {
     assert_eq!(
         resolve_editor_with_env(Some("/usr/bin/hx"), Some("/usr/bin/nano")),
         "/usr/bin/hx"
@@ -7055,8 +7055,24 @@ fn resolve_editor_prefers_visual_then_editor_then_vi() {
         resolve_editor_with_env(Some("  "), Some("/usr/bin/nano")),
         "/usr/bin/nano"
     );
-    assert_eq!(resolve_editor_with_env(None, None), "vi");
-    assert_eq!(resolve_editor_with_env(Some(""), Some(" ")), "vi");
+    assert_eq!(
+        crate::config_cli::resolve_editor_with_env_for(None, None, false),
+        "vi"
+    );
+    assert_eq!(
+        crate::config_cli::resolve_editor_with_env_for(Some(""), Some(" "), false),
+        "vi"
+    );
+    assert_eq!(
+        crate::config_cli::resolve_editor_with_env_for(None, None, true),
+        "notepad.exe"
+    );
+    assert_eq!(
+        crate::config_cli::resolve_editor_with_env_for(Some(""), Some(" "), true),
+        "notepad.exe"
+    );
+    let expected = if cfg!(windows) { "notepad.exe" } else { "vi" };
+    assert_eq!(resolve_editor_with_env(None, None), expected);
 }
 
 /// Asserts every generated line uses a multiple of four leading spaces and

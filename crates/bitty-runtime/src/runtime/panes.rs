@@ -1393,8 +1393,11 @@ impl Runtime {
 /// Extracts the local path from an `OSC 7` cwd report (CTX-0357).
 ///
 /// Only `file://` URLs are trusted — the sole scheme shell integration emits
-/// for a local cwd; any other scheme fails open to the platform default. The
-/// authority component is ignored (ghostty parity), the path is
+/// for a local cwd; any other scheme fails open to the platform default. On
+/// Unix the authority component is ignored (ghostty parity). On Windows a
+/// drive-root path drops its leading slash even when an authority is present,
+/// while a non-empty, non-`localhost` authority with a share path becomes a
+/// UNC path (`\\server\share\dir`). Both authority and path are
 /// percent-decoded, and the result must be absolute for the target platform.
 /// Returns `None` for a missing/relative path, malformed escapes, or
 /// non-UTF-8 decoded bytes.
@@ -1402,25 +1405,65 @@ impl Runtime {
 /// Shared with the session-restore spawn-cwd fallback (CTX-0393), which
 /// replays a captured report through the same validation.
 pub(super) fn osc7_cwd_path(report: &str) -> Option<PathBuf> {
-    let rest = report.strip_prefix("file://")?;
-    let slash = rest.find('/')?;
-    let decoded = String::from_utf8(percent_decode(&rest[slash..])?).ok()?;
-    #[cfg(windows)]
-    let decoded = strip_windows_drive_root(decoded);
-    let path = PathBuf::from(decoded);
-    path.is_absolute().then_some(path)
+    osc7_cwd_path_for(report, cfg!(windows)).map(PathBuf::from)
 }
 
-/// Windows `file://` URLs encode the drive root as `/C:/...`; drop the
-/// leading slash so `Path::is_absolute` sees the drive prefix.
-#[cfg(windows)]
-fn strip_windows_drive_root(path: String) -> String {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        path[1..].to_string()
+/// Platform-parameterized core of [`osc7_cwd_path`] so Windows drive and UNC
+/// semantics are testable on every host.
+fn osc7_cwd_path_for(report: &str, windows: bool) -> Option<String> {
+    let rest = report.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let authority = &rest[..slash];
+    let decoded = String::from_utf8(percent_decode(&rest[slash..])?).ok()?;
+    let path = if windows {
+        if is_windows_drive_root(&decoded) {
+            decoded[1..].to_string()
+        } else if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            let server = String::from_utf8(percent_decode(authority)?).ok()?;
+            if server.is_empty()
+                || server.eq_ignore_ascii_case("localhost")
+                || server.contains(['/', '\\'])
+                || server.chars().any(char::is_control)
+            {
+                return None;
+            }
+            format!(r"\\{server}{}", decoded.replace('/', "\\"))
+        } else {
+            decoded
+        }
     } else {
-        path
+        decoded
+    };
+    is_absolute_for_platform(&path, windows).then_some(path)
+}
+
+/// True when a decoded `file://` path begins with a Windows drive root (`/C:`).
+fn is_windows_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+}
+
+/// Checks whether `path` is absolute under Unix or Windows path rules.
+fn is_absolute_for_platform(path: &str, windows: bool) -> bool {
+    if !windows {
+        return path.starts_with('/');
     }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+    {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(r"\\") else {
+        return false;
+    };
+    let Some((server, share_and_rest)) = rest.split_once('\\') else {
+        return false;
+    };
+    let share = share_and_rest.split('\\').next().unwrap_or_default();
+    !server.is_empty() && !share.is_empty()
 }
 
 /// Decodes `%XX` escapes to bytes; `None` on a truncated escape or a
@@ -1529,6 +1572,34 @@ mod tests {
             osc7_cwd_path("file:///C:/Users/my%20dir"),
             Some(PathBuf::from("C:/Users/my dir"))
         );
+    }
+
+    #[test]
+    fn osc7_path_preserves_windows_unc_authority_with_percent_decoding() {
+        assert_eq!(
+            osc7_cwd_path_for("file://server/share/dir", true).as_deref(),
+            Some(r"\\server\share\dir")
+        );
+        assert_eq!(
+            osc7_cwd_path_for("file://my%20server/my%20share/sub%20dir", true).as_deref(),
+            Some(r"\\my server\my share\sub dir")
+        );
+        assert_eq!(
+            osc7_cwd_path_for("file://server/share", true).as_deref(),
+            Some(r"\\server\share")
+        );
+        // Drive-root URLs with an authority stay drive paths.
+        assert_eq!(
+            osc7_cwd_path_for("file://host/C:/Users/me", true).as_deref(),
+            Some("C:/Users/me")
+        );
+        // `localhost`, missing share, and malformed/separator authorities reject.
+        assert_eq!(osc7_cwd_path_for("file://localhost/share/dir", true), None);
+        assert_eq!(osc7_cwd_path_for("file://LOCALHOST/share/dir", true), None);
+        assert_eq!(osc7_cwd_path_for("file://server/", true), None);
+        assert_eq!(osc7_cwd_path_for("file://bad%2/share/dir", true), None);
+        assert_eq!(osc7_cwd_path_for("file://a%5Cb/share/dir", true), None);
+        assert_eq!(osc7_cwd_path_for("file://a%2Fb/share/dir", true), None);
     }
 
     #[test]

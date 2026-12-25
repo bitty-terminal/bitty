@@ -52,6 +52,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use bitty_winjob::{ChildSpec, ConPtyChild, ConPtyMaster, JobObject};
@@ -169,21 +170,23 @@ fn resolved_env(config: &SpawnConfig) -> Vec<(OsString, OsString)> {
         env.retain(|(existing, _)| !keys_equal(existing, key));
     }
     // Explicit builder entries override the (sanitized) inherited environment.
+    // Remove every case-variant duplicate before pushing so an extra inherited
+    // duplicate cannot shadow the override when `bitty-winjob` sorts and
+    // deduplicates last-wins for `CreateProcessW`.
     for (key, value) in &config.env {
-        match env
-            .iter_mut()
-            .find(|(existing, _)| keys_equal(existing, key))
-        {
-            Some(slot) => slot.1.clone_from(value),
-            None => env.push((key.clone(), value.clone())),
-        }
+        env.retain(|(existing, _)| !keys_equal(existing, key));
+        env.push((key.clone(), value.clone()));
     }
     env
 }
 
-/// Windows environment keys compare case-insensitively.
+/// Windows environment keys compare case-insensitively using the same
+/// length-preserving 1:1 ordinal uppercase folding as `bitty-winjob`'s
+/// environment-block builder (avoiding lossy surrogate replacement).
 fn keys_equal(left: &OsStr, right: &OsStr) -> bool {
-    left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+    let left: Vec<u16> = left.encode_wide().collect();
+    let right: Vec<u16> = right.encode_wide().collect();
+    bitty_winjob::env_keys_equal_ordinal(&left, &right)
 }
 
 pub(crate) fn resize(

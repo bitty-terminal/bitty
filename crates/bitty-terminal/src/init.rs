@@ -7839,7 +7839,7 @@ pub(crate) fn run_init_subcommand_with_io(
                             &state_path,
                             id,
                             args.init_yes,
-                            input,
+                            &mut session_input,
                             output,
                         ) {
                             Ok(summary) => {

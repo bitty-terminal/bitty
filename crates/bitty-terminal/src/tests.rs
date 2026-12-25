@@ -9195,6 +9195,52 @@ fn init_session_input_preserves_unread_bytes_into_line_prompt() {
     assert_eq!(second_line, "n");
 }
 
+#[cfg(not(windows))]
+#[test]
+fn init_session_input_preserves_unread_bytes_into_plugin_consent() {
+    let dir = init_test_dir("session-input-plugin-consent");
+    let state_path = dir.join("bitty-plugins.lua");
+    crate::plugin::init_record_bundled_offline(
+        &state_path,
+        &["bitty-terminal.shell-integration".to_string()],
+    )
+    .expect("offline record seeded");
+
+    // Empty underlying reader: the capability-consent answer exists only in
+    // the shared session queue left behind by an earlier picker refill.
+    let mut inner = std::io::BufReader::new(b"".as_slice());
+    let mut session = crate::init::InitSessionInput::with_pending(&mut inner, b"y\r");
+    let mut output = Vec::new();
+
+    let summary = crate::plugin::init_install_bundled_with_consent(
+        &state_path,
+        "bitty-terminal.shell-integration",
+        false,
+        &mut session,
+        &mut output,
+    )
+    .expect("capability consent read from queued bytes");
+    let printed = String::from_utf8(output).expect("UTF-8");
+    assert!(
+        printed.contains("Grant these capabilities? [y/N]:"),
+        "consent prompt must run: {printed}"
+    );
+    assert!(
+        !summary.to_ascii_lowercase().contains("declined"),
+        "queued 'y' must grant capabilities: {summary}"
+    );
+    assert!(
+        state_path.exists(),
+        "state file remains persisted after consent"
+    );
+    let state = std::fs::read_to_string(&state_path).expect("state readable");
+    assert!(
+        state.contains("enabled = true"),
+        "granted plugin should be enabled: {state}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn init_key_loop_inplace_repaints_with_cursor_up() {
     // In-place frames repaint over the previous frame (cursor-up plus

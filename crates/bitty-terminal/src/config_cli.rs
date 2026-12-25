@@ -1267,17 +1267,32 @@ pub(crate) fn config_usage() -> String {
         .to_string()
 }
 
-/// Resolves the editor for `config edit` without touching the process:
-/// `$VISUAL`, then `$EDITOR`, then `vi`. Pure over injected values for
-/// headless tests.
-pub(crate) fn resolve_editor_with_env(visual: Option<&str>, editor: Option<&str>) -> String {
+/// Default editor when neither `$VISUAL` nor `$EDITOR` is set.
+const fn default_editor(windows: bool) -> &'static str {
+    if windows { "notepad.exe" } else { "vi" }
+}
+
+/// Resolves the editor for `config edit` with the target platform injected so
+/// both Windows and POSIX fallbacks are testable on every host.
+pub(crate) fn resolve_editor_with_env_for(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    windows: bool,
+) -> String {
     for cmd in [visual, editor].into_iter().flatten() {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    "vi".to_string()
+    default_editor(windows).to_string()
+}
+
+/// Resolves the editor for `config edit` without touching the process:
+/// `$VISUAL`, then `$EDITOR`, then the platform default (`notepad.exe` on
+/// Windows, `vi` elsewhere). Pure over injected values for headless tests.
+pub(crate) fn resolve_editor_with_env(visual: Option<&str>, editor: Option<&str>) -> String {
+    resolve_editor_with_env_for(visual, editor, cfg!(windows))
 }
 
 /// Live-environment editor resolution.

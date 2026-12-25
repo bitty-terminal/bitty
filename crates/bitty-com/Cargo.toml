@@ -28,7 +28,7 @@ name = "bitty_com"
 path = "src/lib.rs"
 
 # Pure `std`: no dependencies of any kind, on any target. The Windows launch
-# path uses `std::os::windows::process` (creation flags) rather than a Win32
-# crate, so this manifest stays dependency-free and Linux/macOS legs compile
-# the same source.
+# path uses `std::os::windows::process` (creation flags) plus one narrow
+# `kernel32!SetConsoleCtrlHandler` declaration in `src/ctrl.rs`, so this
+# manifest stays dependency-free and Linux/macOS legs compile the same source.
 [dependencies]

@@ -103,6 +103,10 @@ fn spawn(target: &Path, args: &[String], mode: Mode) -> std::io::Result<Option<i
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
+            // Keep the proxy alive across Ctrl+C while `bitty.exe` handles it
+            // and exits; the guard unregisters automatically on spawn error,
+            // normal return, or unwind.
+            let _ignore_ctrl_c = ignore_ctrl_c();
             let mut child = command.spawn()?;
             let status = child.wait()?;
             Ok(Some(status.code().unwrap_or(EXIT_LAUNCH_FAILED)))
@@ -148,6 +152,22 @@ fn detach(command: &mut Command) {
 fn detach(_command: &mut Command) {
     // POSIX has no equivalent; null stdio plus returning without waiting gives
     // the same contract for manual runs on a developer machine.
+}
+
+/// Non-Windows fallback guard so [`spawn`] stays free of `#[cfg]` branches.
+#[cfg(not(windows))]
+struct NoopCtrlCGuard;
+
+/// Ignore `CTRL_C_EVENT` in the proxy process during [`Mode::WaitCli`].
+#[cfg(windows)]
+fn ignore_ctrl_c() -> crate::ctrl::IgnoreCtrlCGuard {
+    crate::ctrl::IgnoreCtrlCGuard::install()
+}
+
+/// Non-Windows fallback: the proxy does not install a Windows control handler.
+#[cfg(not(windows))]
+fn ignore_ctrl_c() -> NoopCtrlCGuard {
+    NoopCtrlCGuard
 }
 
 #[cfg(test)]

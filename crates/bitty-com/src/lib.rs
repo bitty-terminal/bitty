@@ -33,14 +33,20 @@
 //!
 //! # Safety
 //!
-//! No `unsafe` anywhere: the crate is `#![forbid(unsafe_code)]`, and the only
-//! platform-specific API used is the safe `CommandExt::creation_flags`
-//! extension from `std::os::windows::process` (Windows builds only) plus the two
-//! `CreateProcess` flag constants this crate spells out in [`launch`].
+//! The crate root is `#![deny(unsafe_code)]` (matching `bitty-winjob`). The
+//! only `unsafe` lives in the private Windows-only `ctrl` module, which links
+//! `kernel32!SetConsoleCtrlHandler` to ignore `CTRL_C_EVENT` in the proxy
+//! during [`Mode::WaitCli`] without inheriting that setting into `bitty.exe`.
+//! Everywhere else — including all non-Windows code and `src/main.rs` — uses
+//! safe Rust only (`CommandExt::creation_flags` plus the two `CreateProcess`
+//! flag constants in [`launch`]).
 
-#![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![deny(unsafe_code)]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod ctrl;
 pub mod grammar;
 pub mod launch;
 

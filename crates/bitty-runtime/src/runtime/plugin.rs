@@ -609,10 +609,17 @@ impl Runtime {
 
     pub(super) fn spawn_validated_url(uri: &str) -> Result<(), bitty_platform::PlatformError> {
         use std::process::Command;
-        let (program, prefix) = Self::url_dispatch();
-        if cfg!(target_os = "linux") && !Self::handler_available(program) {
+        let Some((program, prefix)) = Self::url_dispatch() else {
+            return Err(bitty_platform::PlatformError::UrlLaunch(
+                "URL handler is unavailable: SystemRoot is unset or invalid".to_string(),
+            ));
+        };
+        if (cfg!(target_os = "linux") || cfg!(target_os = "windows"))
+            && !Self::handler_available(&program)
+        {
             return Err(bitty_platform::PlatformError::UrlLaunch(format!(
-                "URL handler is unavailable: {program}"
+                "URL handler is unavailable: {}",
+                program.display()
             )));
         }
         let mut command = Command::new(program);
@@ -631,25 +638,96 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn handler_available(program: &str) -> bool {
-        std::path::Path::new(program).is_file()
+    pub(super) fn handler_available(program: &std::path::Path) -> bool {
+        program.is_file()
     }
 
-    pub(super) fn url_handler() -> &'static str {
-        if cfg!(target_os = "windows") {
-            r"C:\Windows\System32\explorer.exe"
-        } else if cfg!(target_os = "macos") {
-            "/usr/bin/open"
-        } else {
-            "/usr/bin/gio"
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn windows_explorer_from_system_root(
+        system_root: Option<&std::ffi::OsStr>,
+    ) -> Option<std::path::PathBuf> {
+        let root = system_root?.to_str()?;
+        let bytes = root.as_bytes();
+        // Require a local drive-rooted absolute path (e.g. `D:\WinRoot`);
+        // reject empty, relative, drive-relative (`D:foo`), root-relative
+        // (`\WinRoot`), UNC (`\\server\share`), control bytes, and `..` segments.
+        let has_drive_root = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        if !has_drive_root
+            || bytes.iter().any(u8::is_ascii_control)
+            || root.split(['\\', '/']).any(|seg| seg == "..")
+        {
+            return None;
+        }
+        let trimmed = root.trim_end_matches(['\\', '/']);
+        Some(std::path::PathBuf::from(format!(r"{trimmed}\explorer.exe")))
+    }
+
+    pub(super) fn url_handler() -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            Self::windows_explorer_from_system_root(std::env::var_os("SystemRoot").as_deref())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Some(std::path::PathBuf::from("/usr/bin/open"))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Some(std::path::PathBuf::from("/usr/bin/gio"))
         }
     }
 
-    pub(super) fn url_dispatch() -> (&'static str, Option<&'static str>) {
+    pub(super) fn url_dispatch() -> Option<(std::path::PathBuf, Option<&'static str>)> {
+        let handler = Self::url_handler()?;
         if cfg!(target_os = "linux") {
-            (Self::url_handler(), Some("open"))
+            Some((handler, Some("open")))
         } else {
-            (Self::url_handler(), None)
+            Some((handler, None))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Runtime;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn windows_explorer_path_is_derived_from_system_root() {
+        assert_eq!(
+            Runtime::windows_explorer_from_system_root(Some(OsStr::new(r"D:\WinRoot"))),
+            Some(PathBuf::from(r"D:\WinRoot\explorer.exe"))
+        );
+        assert_eq!(
+            Runtime::windows_explorer_from_system_root(Some(OsStr::new(r"D:\WinRoot\"))),
+            Some(PathBuf::from(r"D:\WinRoot\explorer.exe"))
+        );
+        assert_eq!(
+            Runtime::windows_explorer_from_system_root(Some(OsStr::new(r"Z:\"))),
+            Some(PathBuf::from(r"Z:\explorer.exe"))
+        );
+        for invalid in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("WinRoot")),
+            Some(OsStr::new(r".\WinRoot")),
+            Some(OsStr::new(r"..\WinRoot")),
+            Some(OsStr::new(r"D:WinRoot")),
+            Some(OsStr::new(r"\WinRoot")),
+            Some(OsStr::new(r"/WinRoot")),
+            Some(OsStr::new(r"\\server\share\WinRoot")),
+            Some(OsStr::new(r"D:\WinRoot\..\evil")),
+            Some(OsStr::new("D:\\WinRoot\0")),
+        ] {
+            assert_eq!(
+                Runtime::windows_explorer_from_system_root(invalid),
+                None,
+                "accepted invalid SystemRoot: {invalid:?}"
+            );
         }
     }
 }

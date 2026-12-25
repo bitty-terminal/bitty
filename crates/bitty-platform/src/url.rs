@@ -134,24 +134,53 @@ fn handler_available(program: &str) -> bool {
     std::path::Path::new(program).is_file()
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_explorer_from_system_root(
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let root = system_root?.to_str()?;
+    let bytes = root.as_bytes();
+    // Require a local drive-rooted absolute path (e.g. `D:\WinRoot`);
+    // reject empty, relative, drive-relative (`D:foo`), root-relative
+    // (`\WinRoot`), UNC (`\\server\share`), control bytes, and `..` segments.
+    let has_drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !has_drive_root
+        || bytes.iter().any(u8::is_ascii_control)
+        || root.split(['\\', '/']).any(|seg| seg == "..")
+    {
+        return None;
+    }
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    Some(std::path::PathBuf::from(format!(r"{trimmed}\explorer.exe")))
+}
+
 #[allow(dead_code)]
-fn url_handler() -> &'static str {
-    if cfg!(target_os = "windows") {
-        r"C:\Windows\System32\explorer.exe"
-    } else if cfg!(target_os = "macos") {
-        "/usr/bin/open"
-    } else {
+fn url_handler() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_explorer_from_system_root(std::env::var_os("SystemRoot").as_deref())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(std::path::PathBuf::from("/usr/bin/open"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
         // `gio` is a native binary, unlike the PATH-resolved xdg-open script.
-        "/usr/bin/gio"
+        Some(std::path::PathBuf::from("/usr/bin/gio"))
     }
 }
 
 #[allow(dead_code)]
-fn url_dispatch() -> (&'static str, Option<&'static str>) {
+fn url_dispatch() -> Option<(std::path::PathBuf, Option<&'static str>)> {
+    let handler = url_handler()?;
     if cfg!(target_os = "linux") {
-        (url_handler(), Some("open"))
+        Some((handler, Some("open")))
     } else {
-        (url_handler(), None)
+        Some((handler, None))
     }
 }
 
@@ -159,7 +188,12 @@ fn url_dispatch() -> (&'static str, Option<&'static str>) {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::handler_available;
-    use super::{is_local_file_url, url_dispatch, url_handler, validate_file_url, validate_url};
+    use super::{
+        is_local_file_url, url_dispatch, url_handler, validate_file_url, validate_url,
+        windows_explorer_from_system_root,
+    };
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
 
     #[test]
     fn adversarial_uri_corpus_is_rejected() {
@@ -199,21 +233,70 @@ mod tests {
     #[test]
     fn handler_is_an_absolute_native_executable() {
         if cfg!(target_os = "windows") {
-            assert_eq!(url_handler(), r"C:\Windows\System32\explorer.exe");
+            let expected =
+                windows_explorer_from_system_root(std::env::var_os("SystemRoot").as_deref());
+            assert_eq!(url_handler(), expected);
+            if let Some(handler) = expected {
+                let display = handler.to_string_lossy();
+                assert!(display.ends_with(r"\explorer.exe"));
+                assert!(!display.to_ascii_lowercase().contains("system32"));
+            }
         } else {
-            assert!(url_handler().starts_with('/'));
-            assert!(!url_handler().contains("xdg-open"));
+            let handler = url_handler().expect("non-Windows URL handler must resolve");
+            assert!(handler.starts_with("/"));
+            assert!(!handler.to_string_lossy().contains("xdg-open"));
+        }
+    }
+
+    #[test]
+    fn windows_explorer_path_is_derived_from_system_root() {
+        assert_eq!(
+            windows_explorer_from_system_root(Some(OsStr::new(r"D:\WinRoot"))),
+            Some(PathBuf::from(r"D:\WinRoot\explorer.exe"))
+        );
+        assert_eq!(
+            windows_explorer_from_system_root(Some(OsStr::new(r"D:\WinRoot\"))),
+            Some(PathBuf::from(r"D:\WinRoot\explorer.exe"))
+        );
+        assert_eq!(
+            windows_explorer_from_system_root(Some(OsStr::new(r"Z:\"))),
+            Some(PathBuf::from(r"Z:\explorer.exe"))
+        );
+        for invalid in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("WinRoot")),
+            Some(OsStr::new(r".\WinRoot")),
+            Some(OsStr::new(r"..\WinRoot")),
+            Some(OsStr::new(r"D:WinRoot")),
+            Some(OsStr::new(r"\WinRoot")),
+            Some(OsStr::new(r"/WinRoot")),
+            Some(OsStr::new(r"\\server\share\WinRoot")),
+            Some(OsStr::new(r"D:\WinRoot\..\evil")),
+            Some(OsStr::new("D:\\WinRoot\0")),
+        ] {
+            assert_eq!(
+                windows_explorer_from_system_root(invalid),
+                None,
+                "accepted invalid SystemRoot: {invalid:?}"
+            );
         }
     }
 
     #[test]
     fn dispatch_uses_separate_native_arguments() {
-        let (program, prefix) = url_dispatch();
-        assert_eq!(program, url_handler());
-        if cfg!(target_os = "linux") {
-            assert_eq!(prefix, Some("open"));
-        } else {
-            assert_eq!(prefix, None);
+        let expected = url_handler();
+        let dispatch = url_dispatch();
+        assert_eq!(
+            dispatch.as_ref().map(|(program, _)| program),
+            expected.as_ref()
+        );
+        if let Some((_, prefix)) = dispatch {
+            if cfg!(target_os = "linux") {
+                assert_eq!(prefix, Some("open"));
+            } else {
+                assert_eq!(prefix, None);
+            }
         }
     }
 

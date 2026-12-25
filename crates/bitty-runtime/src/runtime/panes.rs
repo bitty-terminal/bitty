@@ -1420,7 +1420,7 @@ fn osc7_cwd_path_for(report: &str, windows: bool) -> Option<String> {
             decoded[1..].to_string()
         } else if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
             let server = String::from_utf8(percent_decode(authority)?).ok()?;
-            if server.is_empty()
+            if server.trim().is_empty()
                 || server.eq_ignore_ascii_case("localhost")
                 || server.contains(['/', '\\'])
                 || server.chars().any(char::is_control)
@@ -1593,10 +1593,16 @@ mod tests {
             osc7_cwd_path_for("file://host/C:/Users/me", true).as_deref(),
             Some("C:/Users/me")
         );
-        // `localhost`, missing share, and malformed/separator authorities reject.
+        // `localhost`, whitespace-only, missing share, and malformed/separator authorities reject.
         assert_eq!(osc7_cwd_path_for("file://localhost/share/dir", true), None);
         assert_eq!(osc7_cwd_path_for("file://LOCALHOST/share/dir", true), None);
+        assert_eq!(
+            osc7_cwd_path_for("file://local%68ost/share/dir", true),
+            None
+        );
+        assert_eq!(osc7_cwd_path_for("file://%20/share/dir", true), None);
         assert_eq!(osc7_cwd_path_for("file://server/", true), None);
+        assert_eq!(osc7_cwd_path_for("file://server//dir", true), None);
         assert_eq!(osc7_cwd_path_for("file://bad%2/share/dir", true), None);
         assert_eq!(osc7_cwd_path_for("file://a%5Cb/share/dir", true), None);
         assert_eq!(osc7_cwd_path_for("file://a%2Fb/share/dir", true), None);

@@ -3002,9 +3002,6 @@ pub fn run_bounded(prog: &str, args: &[&str], timeout_secs: u64) -> Option<std::
     }
 }
 
-/// Searches `PATH`-style `path_env` for `name` without spawning a shell.
-///
-/// Caps: at most 256 directories, each at most 4096 bytes, names at most 128
 /// Default Windows executable extension list used when `PATHEXT` is unset or empty.
 const DEFAULT_WINDOWS_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
@@ -3079,6 +3076,9 @@ fn find_on_path_with_pathext(
     None
 }
 
+/// Searches `PATH`-style `path_env` for `name` without spawning a shell.
+///
+/// Caps: at most 256 directories, each at most 4096 bytes, names at most 128
 /// bytes with no control bytes. Returns the first match.
 #[must_use]
 pub fn find_on_path_with(path_env: Option<&str>, name: &str) -> Option<PathBuf> {
@@ -4730,16 +4730,25 @@ mod tests {
         // Default PATHEXT appends .EXE instead of replacing `.12` with `.exe`.
         assert_eq!(
             find_on_path_with_pathext(Some(&path_env), None, "python3.12", true),
-            Some(python_dot_exe)
+            Some(python_dot_exe.clone())
         );
         // Custom PATHEXT finds `.cmd` (and ignores `.bat`/`.com` when absent).
         assert_eq!(
             find_on_path_with_pathext(Some(&path_env), Some(".com;.cmd;.bat"), "tool", true),
             Some(tool_cmd)
         );
-        // Empty/separator-only PATHEXT falls back to default `.COM;.EXE;.BAT;.CMD`.
+        // Whitespace-padded entries trim cleanly before matching.
+        assert_eq!(
+            find_on_path_with_pathext(Some(&path_env), Some(" .EXE ; .CMD "), "python3.12", true),
+            Some(python_dot_exe)
+        );
+        // Empty/separator-only/bare-dot PATHEXT falls back to default `.COM;.EXE;.BAT;.CMD`.
         assert_eq!(
             find_on_path_with_pathext(Some(&path_env), Some(";;"), "runner", true),
+            Some(fallback_bat.clone())
+        );
+        assert_eq!(
+            find_on_path_with_pathext(Some(&path_env), Some(".;."), "runner", true),
             Some(fallback_bat)
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
 #[cfg(windows)]
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -232,15 +234,117 @@ const PICKER_INPUT_CLEAR: u32 =
 #[cfg(windows)]
 const PICKER_INPUT_SET: u32 = ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT;
 
+/// UTF-16 chunk size read from `ReadConsoleW` per refill.
+///
+/// Large enough to carry a whole ANSI escape sequence (`ESC [ ...`) or a
+/// pasted word without splitting, small enough to stay on the stack.
+#[cfg(windows)]
+const CONSOLE_READ_UTF16_UNITS: usize = 64;
+
+/// Bounded byte queue decoding UTF-16 `ReadConsoleW` chunks into UTF-8 bytes
+/// (bitty#3314).
+///
+/// Reading through `std::io::StdinLock` split multi-byte VT arrow sequences
+/// (`ESC [ A`) across `StdinLock`'s hidden internal buffer and the OS console
+/// queue, making `PeekConsoleInputW` report empty after the leading `0x1b`.
+/// Keeping the decoded bytes here lets readiness checks inspect buffered bytes
+/// first without ever touching `StdinLock`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct Utf16ByteQueue {
+    bytes: VecDeque<u8>,
+    pending_high_surrogate: Option<u16>,
+}
+
+#[cfg(any(windows, test))]
+impl Utf16ByteQueue {
+    fn has_buffered(&self) -> bool {
+        !self.bytes.is_empty()
+    }
+
+    fn pop_byte(&mut self) -> Option<u8> {
+        self.bytes.pop_front()
+    }
+
+    fn push_utf16(&mut self, units: &[u16]) {
+        let mut encode_buf = [0u8; 4];
+        for &unit in units {
+            let ch = if let Some(high) = self.pending_high_surrogate.take() {
+                if (0xDC00..=0xDFFF).contains(&unit) {
+                    let combined =
+                        0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+                    char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER)
+                } else {
+                    self.bytes.extend(
+                        char::REPLACEMENT_CHARACTER
+                            .encode_utf8(&mut encode_buf)
+                            .as_bytes(),
+                    );
+                    if (0xD800..=0xDBFF).contains(&unit) {
+                        self.pending_high_surrogate = Some(unit);
+                        continue;
+                    }
+                    char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER)
+                }
+            } else if (0xD800..=0xDBFF).contains(&unit) {
+                self.pending_high_surrogate = Some(unit);
+                continue;
+            } else {
+                char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER)
+            };
+            self.bytes
+                .extend(ch.encode_utf8(&mut encode_buf).as_bytes());
+        }
+    }
+}
+
 /// Saved console modes restored when a picker gives stdin back (bitty#3310).
 ///
 /// Holds both handles it changed so `Drop` restores exactly the mode that was
-/// there before, including on an early return or a panic in the wizard.
+/// there before, including on an early return or a panic in the wizard, plus
+/// the picker's own decoded input queue so multi-byte VT sequences read in one
+/// `ReadConsoleW` call are never orphaned (bitty#3314).
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct PickerConsoleGuard {
     input_mode: u32,
     output_mode: Option<u32>,
+    pending: Utf16ByteQueue,
+}
+
+#[cfg(windows)]
+impl PickerConsoleGuard {
+    /// True when bytes from a previous `ReadConsoleW` call are already waiting.
+    #[must_use]
+    pub fn has_buffered_input(&self) -> bool {
+        self.pending.has_buffered()
+    }
+
+    /// Reads one UTF-8 byte directly from the console input stream, draining
+    /// buffered bytes from earlier multi-byte reads before calling
+    /// `ReadConsoleW`. Returns `None` on EOF or I/O error.
+    pub fn read_key_byte(&mut self) -> Option<u8> {
+        let mut units = [0u16; CONSOLE_READ_UTF16_UNITS];
+        loop {
+            if let Some(byte) = self.pending.pop_byte() {
+                return Some(byte);
+            }
+            match crate::ffi::read_console_utf16(&mut units) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => self.pending.push_utf16(&units[..read]),
+            }
+        }
+    }
+
+    /// Whether a byte is already buffered or a key-down record arrives within
+    /// `timeout_ms`.
+    #[must_use]
+    pub fn wait_for_key_byte(&mut self, timeout_ms: u32) -> bool {
+        if self.pending.has_buffered() || crate::ffi::console_has_key_press() {
+            return true;
+        }
+        crate::ffi::wait_for_console_input(timeout_ms)
+    }
 }
 
 #[cfg(windows)]
@@ -277,6 +381,7 @@ pub fn enter_picker_input() -> io::Result<PickerConsoleGuard> {
     Ok(PickerConsoleGuard {
         input_mode,
         output_mode: Some(output_mode),
+        pending: Utf16ByteQueue::default(),
     })
 }
 
@@ -405,31 +510,81 @@ mod tests {
         );
 
         let detached = stream_specs(ConsoleStreams::Detached);
-        assert_eq!(
-            detached,
-            [
-                StreamAdoptSpec {
-                    stream: StandardStream::Input,
-                    device: "NUL",
-                    read: true,
-                    write: true,
-                    share_mode: 0x3,
-                },
-                StreamAdoptSpec {
-                    stream: StandardStream::Output,
-                    device: "NUL",
-                    read: true,
-                    write: true,
-                    share_mode: 0x3,
-                },
-                StreamAdoptSpec {
-                    stream: StandardStream::Error,
-                    device: "NUL",
-                    read: true,
-                    write: true,
-                    share_mode: 0x3,
-                },
-            ]
-        );
+        assert_eq!(detached, expected_detached());
+    }
+
+    fn expected_detached() -> [StreamAdoptSpec; 3] {
+        [
+            StreamAdoptSpec {
+                stream: StandardStream::Input,
+                device: "NUL",
+                read: true,
+                write: true,
+                share_mode: 0x3,
+            },
+            StreamAdoptSpec {
+                stream: StandardStream::Output,
+                device: "NUL",
+                read: true,
+                write: true,
+                share_mode: 0x3,
+            },
+            StreamAdoptSpec {
+                stream: StandardStream::Error,
+                device: "NUL",
+                read: true,
+                write: true,
+                share_mode: 0x3,
+            },
+        ]
+    }
+
+    #[test]
+    fn utf16_queue_preserves_arrow_escape_burst() {
+        let mut queue = Utf16ByteQueue::default();
+        let arrow_up: Vec<u16> = "\x1b[A".encode_utf16().collect();
+        queue.push_utf16(&arrow_up);
+        assert!(queue.has_buffered());
+        assert_eq!(queue.pop_byte(), Some(0x1b));
+        assert!(queue.has_buffered());
+        assert_eq!(queue.pop_byte(), Some(b'['));
+        assert!(queue.has_buffered());
+        assert_eq!(queue.pop_byte(), Some(b'A'));
+        assert!(!queue.has_buffered());
+        assert_eq!(queue.pop_byte(), None);
+    }
+
+    #[test]
+    fn utf16_queue_handles_split_surrogate_and_cjk() {
+        let mut queue = Utf16ByteQueue::default();
+        // U+10437 (DESERET SMALL LETTER YEE) split across two ReadConsoleW chunks.
+        queue.push_utf16(&[0xD801]);
+        assert!(!queue.has_buffered());
+        queue.push_utf16(&[0xDC37]);
+        let mut got = Vec::new();
+        while let Some(byte) = queue.pop_byte() {
+            got.push(byte);
+        }
+        assert_eq!(String::from_utf8(got).expect("utf8"), "\u{10437}");
+
+        // BMP CJK text.
+        let cjk: Vec<u16> = "中文".encode_utf16().collect();
+        queue.push_utf16(&cjk);
+        let mut got = Vec::new();
+        while let Some(byte) = queue.pop_byte() {
+            got.push(byte);
+        }
+        assert_eq!(String::from_utf8(got).expect("utf8"), "中文");
+    }
+
+    #[test]
+    fn utf16_queue_replaces_unpaired_surrogate() {
+        let mut queue = Utf16ByteQueue::default();
+        queue.push_utf16(&[0xD83D, u16::from(b'x')]);
+        let mut got = Vec::new();
+        while let Some(byte) = queue.pop_byte() {
+            got.push(byte);
+        }
+        assert_eq!(String::from_utf8(got).expect("utf8"), "\u{FFFD}x");
     }
 }

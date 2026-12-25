@@ -266,6 +266,18 @@ impl Utf16ByteQueue {
         self.bytes.pop_front()
     }
 
+    /// Flushes a dangling high surrogate as `U+FFFD` at EOF or read failure.
+    fn flush_pending(&mut self) {
+        if self.pending_high_surrogate.take().is_some() {
+            let mut encode_buf = [0u8; 4];
+            self.bytes.extend(
+                char::REPLACEMENT_CHARACTER
+                    .encode_utf8(&mut encode_buf)
+                    .as_bytes(),
+            );
+        }
+    }
+
     fn push_utf16(&mut self, units: &[u16]) {
         let mut encode_buf = [0u8; 4];
         for &unit in units {
@@ -322,16 +334,25 @@ impl PickerConsoleGuard {
 
     /// Reads one UTF-8 byte directly from the console input stream, draining
     /// buffered bytes from earlier multi-byte reads before calling
-    /// `ReadConsoleW`. Returns `None` on EOF or I/O error.
+    /// `ReadConsoleW`. Returns `None` on EOF or I/O error (after flushing any
+    /// trailing unpaired high surrogate as `U+FFFD`).
     pub fn read_key_byte(&mut self) -> Option<u8> {
+        if let Some(byte) = self.pending.pop_byte() {
+            return Some(byte);
+        }
         let mut units = [0u16; CONSOLE_READ_UTF16_UNITS];
         loop {
-            if let Some(byte) = self.pending.pop_byte() {
-                return Some(byte);
-            }
             match crate::ffi::read_console_utf16(&mut units) {
-                Ok(0) | Err(_) => return None,
-                Ok(read) => self.pending.push_utf16(&units[..read]),
+                Ok(0) | Err(_) => {
+                    self.pending.flush_pending();
+                    return self.pending.pop_byte();
+                }
+                Ok(read) => {
+                    self.pending.push_utf16(&units[..read]);
+                    if let Some(byte) = self.pending.pop_byte() {
+                        return Some(byte);
+                    }
+                }
             }
         }
     }
@@ -340,10 +361,7 @@ impl PickerConsoleGuard {
     /// `timeout_ms`.
     #[must_use]
     pub fn wait_for_key_byte(&mut self, timeout_ms: u32) -> bool {
-        if self.pending.has_buffered() || crate::ffi::console_has_key_press() {
-            return true;
-        }
-        crate::ffi::wait_for_console_input(timeout_ms)
+        self.pending.has_buffered() || crate::ffi::wait_for_console_input(timeout_ms)
     }
 }
 
@@ -586,5 +604,21 @@ mod tests {
             got.push(byte);
         }
         assert_eq!(String::from_utf8(got).expect("utf8"), "\u{FFFD}x");
+    }
+
+    #[test]
+    fn utf16_queue_flushes_trailing_high_surrogate() {
+        let mut queue = Utf16ByteQueue::default();
+        queue.push_utf16(&[0xD83D]);
+        assert!(!queue.has_buffered());
+        queue.flush_pending();
+        let mut got = Vec::new();
+        while let Some(byte) = queue.pop_byte() {
+            got.push(byte);
+        }
+        assert_eq!(String::from_utf8(got).expect("utf8"), "\u{FFFD}");
+        // Flushing again is a no-op.
+        queue.flush_pending();
+        assert!(!queue.has_buffered());
     }
 }

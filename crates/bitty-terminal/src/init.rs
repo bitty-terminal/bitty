@@ -2583,8 +2583,8 @@ fn init_stdin_wait_blocking(_input: &mut dyn std::io::BufRead) -> bool {
 /// surfaces as `WouldBlock`: park in `poll` instead of spinning or (worse)
 /// mistaking a thinking user for EOF.
 ///
-/// (Dispatched on Unix and a live Windows console; other targets and headless
-/// runs only reach this through tests, hence the dead-code allowance.)
+/// (Used on Unix and by `BufRead` callers/tests; live Windows consoles read
+/// directly through `bitty_winjob::PickerConsoleGuard`.)
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn init_key_read_byte(input: &mut dyn std::io::BufRead) -> Option<u8> {
     let mut byte = [0u8; 1];
@@ -2606,7 +2606,7 @@ fn init_key_read_byte(input: &mut dyn std::io::BufRead) -> Option<u8> {
 ///
 /// Unix and headless tests read through a [`std::io::BufRead`] paired with a
 /// readiness probe; Windows live consoles read and wait through
-/// [`bitty_winjob::PickerConsoleGuard`] directly so multi-byte VT sequences
+/// `bitty_winjob::PickerConsoleGuard` directly so multi-byte VT sequences
 /// (arrows, Home/End/Delete) returned in one `ReadConsoleW` call are never
 /// stranded inside `StdinLock`'s hidden buffer (bitty#3314).
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]

@@ -310,46 +310,150 @@ impl Utf16ByteQueue {
     }
 }
 
+/// Win32 virtual-key codes for standalone modifier keys that emit no bytes
+/// on their own in virtual-terminal input mode (bitty#3314 review).
+const VK_SHIFT_CODE: u16 = 0x10;
+const VK_CONTROL_CODE: u16 = 0x11;
+const VK_MENU_CODE: u16 = 0x12;
+const VK_LSHIFT_CODE: u16 = 0xA0;
+const VK_RSHIFT_CODE: u16 = 0xA1;
+const VK_LCONTROL_CODE: u16 = 0xA2;
+const VK_RCONTROL_CODE: u16 = 0xA3;
+const VK_LMENU_CODE: u16 = 0xA4;
+const VK_RMENU_CODE: u16 = 0xA5;
+
+/// True when `virtual_key` is a generic or left/right Shift, Ctrl, or Alt key.
+pub(crate) const fn is_modifier_only_vk(virtual_key: u16) -> bool {
+    matches!(
+        virtual_key,
+        VK_SHIFT_CODE
+            | VK_CONTROL_CODE
+            | VK_MENU_CODE
+            | VK_LSHIFT_CODE
+            | VK_RSHIFT_CODE
+            | VK_LCONTROL_CODE
+            | VK_RCONTROL_CODE
+            | VK_LMENU_CODE
+            | VK_RMENU_CODE
+    )
+}
+
+/// True when a console `KEY_EVENT` represents a non-modifier key-down.
+///
+/// Intentionally does not require a non-zero `uChar`: arrow, Home/End/Delete,
+/// and other VT keys can carry no Unicode character.
+#[cfg(any(windows, test))]
+pub(crate) const fn is_actionable_key_event(key_down: bool, virtual_key: u16) -> bool {
+    key_down && !is_modifier_only_vk(virtual_key)
+}
+
+/// Next action for one peeked batch during an exclusive-reader consuming wait.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitBatchAction {
+    /// Actionable key-down found after `consume_leading` noise records.
+    Ready { consume_leading: usize },
+    /// All `count` peeked records are non-actionable; drop them and recheck.
+    DropNoise { count: usize },
+    /// Queue is empty; block on the console handle up to the deadline.
+    Wait,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_wait_batch(flags: &[bool]) -> WaitBatchAction {
+    if let Some(key_pos) = flags.iter().position(|&is_key| is_key) {
+        WaitBatchAction::Ready {
+            consume_leading: key_pos,
+        }
+    } else if !flags.is_empty() {
+        WaitBatchAction::DropNoise { count: flags.len() }
+    } else {
+        WaitBatchAction::Wait
+    }
+}
+
+/// Reusable decoded UTF-8 byte queue carried across consecutive
+/// [`PickerConsoleGuard`] scopes so unread bytes from a multi-character
+/// `ReadConsoleW` refill survive prompt boundaries (bitty#3314).
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct ConsoleInputQueue {
+    inner: Utf16ByteQueue,
+}
+
+#[cfg(windows)]
+impl ConsoleInputQueue {
+    /// Creates an empty queue.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when decoded bytes from an earlier `ReadConsoleW` call are waiting.
+    #[must_use]
+    pub fn has_buffered(&self) -> bool {
+        self.inner.has_buffered()
+    }
+
+    /// Pops the next buffered byte, if any.
+    pub fn pop_byte(&mut self) -> Option<u8> {
+        self.inner.pop_byte()
+    }
+
+    /// Returns the front and back slices of the decoded byte buffer (for
+    /// `BufRead` handoff to line-input prompts).
+    #[must_use]
+    pub fn as_slices(&self) -> (&[u8], &[u8]) {
+        self.inner.bytes.as_slices()
+    }
+
+    /// Drops the first `amt` buffered bytes (clamped to buffered length).
+    pub fn consume(&mut self, amt: usize) {
+        let drop_len = amt.min(self.inner.bytes.len());
+        self.inner.bytes.drain(..drop_len);
+    }
+
+    /// Flushes a dangling high surrogate as `U+FFFD` when transitioning to
+    /// line input or EOF.
+    pub fn flush_pending(&mut self) {
+        self.inner.flush_pending();
+    }
+}
+
 /// Saved console modes restored when a picker gives stdin back (bitty#3310).
 ///
 /// Holds both handles it changed so `Drop` restores exactly the mode that was
-/// there before, including on an early return or a panic in the wizard, plus
-/// the picker's own decoded input queue so multi-byte VT sequences read in one
-/// `ReadConsoleW` call are never orphaned (bitty#3314).
+/// there before, including on an early return or a panic in the wizard. The
+/// decoded byte queue lives outside this guard in [`ConsoleInputQueue`] so
+/// unread bytes from multi-character `ReadConsoleW` refills survive across
+/// prompt boundaries (bitty#3314).
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct PickerConsoleGuard {
     input_mode: u32,
     output_mode: Option<u32>,
-    pending: Utf16ByteQueue,
 }
 
 #[cfg(windows)]
 impl PickerConsoleGuard {
-    /// True when bytes from a previous `ReadConsoleW` call are already waiting.
-    #[must_use]
-    pub fn has_buffered_input(&self) -> bool {
-        self.pending.has_buffered()
-    }
-
-    /// Reads one UTF-8 byte directly from the console input stream, draining
-    /// buffered bytes from earlier multi-byte reads before calling
-    /// `ReadConsoleW`. Returns `None` on EOF or I/O error (after flushing any
-    /// trailing unpaired high surrogate as `U+FFFD`).
-    pub fn read_key_byte(&mut self) -> Option<u8> {
-        if let Some(byte) = self.pending.pop_byte() {
+    /// Reads one UTF-8 byte directly from the console input stream using
+    /// `queue`, draining buffered bytes from earlier multi-byte reads before
+    /// calling `ReadConsoleW`. Returns `None` on EOF or I/O error (after
+    /// flushing any trailing unpaired high surrogate as `U+FFFD`).
+    pub fn read_key_byte(&mut self, queue: &mut ConsoleInputQueue) -> Option<u8> {
+        if let Some(byte) = queue.inner.pop_byte() {
             return Some(byte);
         }
         let mut units = [0u16; CONSOLE_READ_UTF16_UNITS];
         loop {
             match crate::ffi::read_console_utf16(&mut units) {
                 Ok(0) | Err(_) => {
-                    self.pending.flush_pending();
-                    return self.pending.pop_byte();
+                    queue.inner.flush_pending();
+                    return queue.inner.pop_byte();
                 }
                 Ok(read) => {
-                    self.pending.push_utf16(&units[..read]);
-                    if let Some(byte) = self.pending.pop_byte() {
+                    queue.inner.push_utf16(&units[..read]);
+                    if let Some(byte) = queue.inner.pop_byte() {
                         return Some(byte);
                     }
                 }
@@ -357,11 +461,16 @@ impl PickerConsoleGuard {
         }
     }
 
-    /// Whether a byte is already buffered or a key-down record arrives within
-    /// `timeout_ms`.
+    /// Whether a byte is already buffered in `queue` or an actionable key-down
+    /// record arrives within `timeout_ms`.
+    ///
+    /// **Exclusive-reader contract:** discards leading non-actionable console
+    /// records (key-up, focus, mouse, resize, menu, modifier-only key-downs)
+    /// within the deadline. This is safe only while this guard holds picker
+    /// input mode exclusively.
     #[must_use]
-    pub fn wait_for_key_byte(&mut self, timeout_ms: u32) -> bool {
-        self.pending.has_buffered() || crate::ffi::wait_for_console_input(timeout_ms)
+    pub fn wait_for_key_byte(&mut self, queue: &mut ConsoleInputQueue, timeout_ms: u32) -> bool {
+        queue.has_buffered() || crate::ffi::wait_for_console_key_press(timeout_ms)
     }
 }
 
@@ -399,7 +508,6 @@ pub fn enter_picker_input() -> io::Result<PickerConsoleGuard> {
     Ok(PickerConsoleGuard {
         input_mode,
         output_mode: Some(output_mode),
-        pending: Utf16ByteQueue::default(),
     })
 }
 
@@ -454,7 +562,13 @@ pub fn input_pending() -> bool {
     crate::ffi::console_has_key_press()
 }
 
-/// Whether a key is waiting, blocking at most `timeout_ms`.
+/// Whether an actionable key press is waiting, blocking at most `timeout_ms`.
+///
+/// Strictly observational: only peeks the console input queue and never
+/// removes records, so callers do not need exclusive reader ownership.
+/// Returns `false` immediately if non-actionable records occupy the front of
+/// the queue. Exclusive picker loops use [`PickerConsoleGuard::wait_for_key_byte`]
+/// instead so leading noise records are drained within the deadline.
 #[cfg(windows)]
 #[must_use]
 pub fn wait_for_key(timeout_ms: u32) -> bool {
@@ -620,5 +734,56 @@ mod tests {
         // Flushing again is a no-op.
         queue.flush_pending();
         assert!(!queue.has_buffered());
+    }
+
+    #[test]
+    fn actionable_key_event_excludes_modifiers_and_allows_arrows() {
+        for modifier in [
+            VK_SHIFT_CODE,
+            VK_CONTROL_CODE,
+            VK_MENU_CODE,
+            VK_LSHIFT_CODE,
+            VK_RSHIFT_CODE,
+            VK_LCONTROL_CODE,
+            VK_RCONTROL_CODE,
+            VK_LMENU_CODE,
+            VK_RMENU_CODE,
+        ] {
+            assert!(
+                !is_actionable_key_event(true, modifier),
+                "modifier vk {modifier:#x} must not be actionable"
+            );
+            assert!(!is_actionable_key_event(false, modifier));
+        }
+        // Arrow keys (VK_LEFT..=VK_DOWN), Enter, and printable keys remain actionable.
+        for vk in [0x25, 0x26, 0x27, 0x28, 0x0D, u16::from(b'J')] {
+            assert!(is_actionable_key_event(true, vk));
+            assert!(!is_actionable_key_event(false, vk));
+        }
+    }
+
+    #[test]
+    fn esc_followed_by_modifier_only_key_down_does_not_report_ready() {
+        // Simulates bare ESC already read, then a Shift/Ctrl/Alt key-down arrives.
+        let flags = [
+            is_actionable_key_event(true, VK_LSHIFT_CODE),
+            is_actionable_key_event(true, VK_CONTROL_CODE),
+            is_actionable_key_event(true, VK_RMENU_CODE),
+        ];
+        assert_eq!(
+            classify_wait_batch(&flags),
+            WaitBatchAction::DropNoise { count: 3 }
+        );
+        // When a real key-down follows leading noise, only the noise is consumed.
+        let flags_with_arrow = [
+            is_actionable_key_event(true, VK_SHIFT_CODE),
+            is_actionable_key_event(false, 0x26),
+            is_actionable_key_event(true, 0x26),
+        ];
+        assert_eq!(
+            classify_wait_batch(&flags_with_arrow),
+            WaitBatchAction::Ready { consume_leading: 2 }
+        );
+        assert_eq!(classify_wait_batch(&[]), WaitBatchAction::Wait);
     }
 }

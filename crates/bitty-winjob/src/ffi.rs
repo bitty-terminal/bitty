@@ -726,13 +726,20 @@ pub(crate) fn set_console_mode(which: STD_HANDLE, mode: u32) -> io::Result<()> {
 /// for a key-down record.
 const PEEK_RECORDS: usize = 16;
 
-/// True when `record` is a key-down event (the only record a non-line-mode
-/// console read turns into bytes).
+/// True when `record` is an actionable (non-modifier) key-down event.
+///
+/// Modifier-only key-downs (Shift/Ctrl/Alt, generic and left/right) emit no
+/// bytes in VT input mode; excluding them prevents bare-Esc cancellation from
+/// blocking on `ReadConsoleW`. Does not require a non-zero `uChar`, since arrow
+/// and other VT keys can carry no Unicode character.
 fn is_key_press(record: &INPUT_RECORD) -> bool {
+    if u32::from(record.EventType) != KEY_EVENT {
+        return false;
+    }
     // SAFETY: `EventType == KEY_EVENT` means the union's `KeyEvent` arm is
-    // the one the kernel filled; key-down is the only record a
-    // non-line-mode read turns into bytes.
-    u32::from(record.EventType) == KEY_EVENT && unsafe { record.Event.KeyEvent.bKeyDown } != 0
+    // the one the kernel filled.
+    let key = unsafe { record.Event.KeyEvent };
+    crate::console::is_actionable_key_event(key.bKeyDown != 0, key.wVirtualKeyCode)
 }
 
 /// Peeks up to `records.len()` queued console input records without removing
@@ -800,17 +807,12 @@ pub(crate) fn read_console_utf16(buf: &mut [u16]) -> io::Result<usize> {
     Ok(usize::try_from(read).unwrap_or(0).min(buf.len()))
 }
 
-/// Blocks at most `timeout_ms` until a key-down console record is queued.
+/// Observes whether an actionable key-down record is queued within
+/// `timeout_ms` without removing any console input records.
 ///
-/// Key-up, focus, mouse, resize, and menu records also signal the console
-/// input handle, so waking once on `WaitForSingleObject` would report ready
-/// for records that never produce bytes in non-line mode. This loop peeks
-/// the queue, discards leading non-key-down records so the handle does not
-/// spin signaled, and keeps waiting only for the remaining deadline.
-///
-/// Assumes a single console reader (the interactive picker holds the input
-/// mode exclusively for its scope), so records peeked here are not raced by
-/// another consumer before `ReadConsoleInputW` removes leading noise.
+/// Safe without exclusive reader ownership. If non-actionable records occupy
+/// the front of the queue (keeping the handle signaled), returns `false`
+/// immediately instead of spinning or discarding another reader's events.
 pub(crate) fn wait_for_console_input(timeout_ms: u32) -> bool {
     // SAFETY: `GetStdHandle` only reads the process handle-table entry.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -823,25 +825,73 @@ pub(crate) fn wait_for_console_input(timeout_ms: u32) -> bool {
         let Some(peeked) = peek_console_records(handle, &mut records) else {
             return false;
         };
-        if let Some(key_pos) = records.iter().take(peeked).position(is_key_press) {
-            if key_pos == 0 {
-                return true;
-            }
-            // Drop stale non-key-down records ahead of the key-down so the
-            // next read hits the key press directly without waiting on them.
-            if consume_console_records(handle, &mut records[..key_pos]) == 0 {
-                return false;
-            }
+        if records.iter().take(peeked).any(is_key_press) {
             return true;
         }
         if peeked > 0 {
-            if consume_console_records(handle, &mut records[..peeked]) == 0 {
-                return false;
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let wait_ms = u32::try_from(remaining.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        // SAFETY: `handle` came from `GetStdHandle` above and is used only
+        // for this wait; no other thread can close it.
+        if !matches!(
+            unsafe { WaitForSingleObject(handle, wait_ms) },
+            WAIT_OBJECT_0
+        ) {
+            return false;
+        }
+    }
+}
+
+/// Exclusive-reader wait that blocks at most `timeout_ms` until an actionable
+/// key-down console record is queued, discarding leading non-actionable
+/// records so the console handle does not spin signaled.
+///
+/// **Requires exclusive console reader ownership** (held by
+/// [`crate::console::PickerConsoleGuard`]). Fails closed (`false`) if either
+/// `PeekConsoleInputW` or `ReadConsoleInputW` fails, or once `deadline` passes.
+pub(crate) fn wait_for_console_key_press(timeout_ms: u32) -> bool {
+    // SAFETY: `GetStdHandle` only reads the process handle-table entry.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let mut records = [console_input_record(); PEEK_RECORDS];
+    let mut flags = [false; PEEK_RECORDS];
+    loop {
+        let Some(peeked) = peek_console_records(handle, &mut records) else {
+            return false;
+        };
+        for (flag, record) in flags.iter_mut().zip(records.iter()).take(peeked) {
+            *flag = is_key_press(record);
+        }
+        match crate::console::classify_wait_batch(&flags[..peeked]) {
+            crate::console::WaitBatchAction::Ready { consume_leading: 0 } => {
+                return true;
             }
-            if timeout_ms == 0 || Instant::now() >= deadline {
-                return false;
+            crate::console::WaitBatchAction::Ready { consume_leading } => {
+                if consume_console_records(handle, &mut records[..consume_leading]) == 0 {
+                    return false;
+                }
+                return true;
             }
-            continue;
+            crate::console::WaitBatchAction::DropNoise { count } => {
+                if consume_console_records(handle, &mut records[..count]) == 0 {
+                    return false;
+                }
+                if timeout_ms == 0 || Instant::now() >= deadline {
+                    return false;
+                }
+                continue;
+            }
+            crate::console::WaitBatchAction::Wait => {}
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

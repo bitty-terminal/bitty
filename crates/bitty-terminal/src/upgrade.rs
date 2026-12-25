@@ -419,6 +419,21 @@ fn process_env(key: &str) -> Option<String> {
 /// Default Windows `PATHEXT` list used when the variable is unset or empty.
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
+/// Extensions directly spawnable by `std::process::Command::new` on Windows
+/// (`.bat`/`.cmd` go through stdlib `make_bat_command_line` escaping since Rust
+/// 1.77.2; interpreter-only scripts such as `.ps1`, `.vbs`, `.js`, and `.py`
+/// cannot be spawned directly via `CreateProcessW`).
+const WINDOWS_DIRECT_SPAWN_EXTS: &[&str] = &["com", "exe", "bat", "cmd"];
+
+/// Returns `true` when `ext` (with or without a single leading `.`) is
+/// directly spawnable by `std::process::Command::new` on Windows.
+fn is_windows_direct_spawn_ext(ext: &str) -> bool {
+    let bare = ext.strip_prefix('.').unwrap_or(ext);
+    WINDOWS_DIRECT_SPAWN_EXTS
+        .iter()
+        .any(|allowed| bare.eq_ignore_ascii_case(allowed))
+}
+
 /// Parses a semicolon-separated `PATHEXT` value into candidate extensions.
 fn parse_pathext(pathext: Option<&str>) -> Vec<String> {
     let raw = pathext
@@ -454,19 +469,28 @@ fn has_pathext(tool: &str, extensions: &[String]) -> bool {
 
 /// Candidate lookup in one directory using Windows `PATHEXT` semantics.
 ///
-/// Appends each `PATHEXT` extension rather than replacing an existing one, and
-/// never selects an extensionless file when `PATHEXT` applies. Also checks the
-/// ASCII-lowercased extension when the exact casing misses so uppercase
-/// `PATHEXT` defaults match lowercase shims (e.g. `scoop.cmd`) on
-/// case-sensitive filesystems during tests.
+/// Appends each `PATHEXT` extension rather than replacing an existing one,
+/// never selects an extensionless file when `PATHEXT` applies, and skips
+/// interpreter-only script extensions that `Command::new` cannot spawn
+/// directly. Also checks the ASCII-lowercased extension when the exact casing
+/// misses so uppercase `PATHEXT` defaults match lowercase shims (e.g.
+/// `scoop.cmd`) on case-sensitive filesystems during tests.
 fn find_windows_candidate(dir: &Path, tool: &str, extensions: &[String]) -> Option<PathBuf> {
-    if has_pathext(tool, extensions) {
+    if has_pathext(tool, extensions)
+        && Path::new(tool)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(is_windows_direct_spawn_ext)
+    {
         let candidate = dir.join(tool);
         if is_regular_file(&candidate) {
             return Some(candidate);
         }
     }
     for ext in extensions {
+        if !is_windows_direct_spawn_ext(ext) {
+            continue;
+        }
         let candidate = dir.join(format!("{tool}{ext}"));
         if is_regular_file(&candidate) {
             return Some(candidate);
@@ -2986,7 +3010,34 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
                 Some(".EXE;.CMD"),
                 true
             ),
-            Some(scoop_cmd)
+            Some(scoop_cmd.clone())
+        );
+
+        // Interpreter-only scripts (e.g. `.ps1`) are skipped in favor of
+        // directly spawnable shims and rejected even when named explicitly.
+        let scoop_ps1 = shims.join("scoop.ps1");
+        std::fs::write(&scoop_ps1, b"Write-Output ok\r\n").expect("write scoop.ps1");
+        assert_win_match(
+            which_in_platform(
+                "scoop",
+                std::slice::from_ref(&shims),
+                Some(".PS1;.CMD"),
+                true,
+            ),
+            &scoop_cmd,
+        );
+        assert_eq!(
+            which_in_platform("scoop", std::slice::from_ref(&shims), Some(".PS1"), true),
+            None
+        );
+        assert_eq!(
+            which_in_platform(
+                "scoop.ps1",
+                std::slice::from_ref(&shims),
+                Some(".PS1;.CMD"),
+                true,
+            ),
+            None
         );
     }
 

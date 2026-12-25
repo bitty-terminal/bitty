@@ -60,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -307,35 +308,27 @@ impl Channel {
 
     /// Fixed argv for the user-scoped delegated channels (`--yes` only).
     ///
-    /// On Windows, when `scoop` resolves to a `.cmd` or `.bat` shim, it is
-    /// invoked through `COMSPEC` (falling back to `cmd.exe`) with `/d /c`.
+    /// On Windows, when `scoop` resolves to a concrete shim path (e.g.
+    /// `scoop.cmd`), pass it directly as `argv[0]` rather than wrapping it in
+    /// `%COMSPEC%` / `cmd.exe`, so Rust's `std::process::Command` applies its
+    /// batch-file escaping (`make_bat_command_line`) and resolves `cmd.exe`
+    /// from the system directory.
     fn delegated_argv(
         self,
         helper: Option<&str>,
         tool_path: Option<&Path>,
-        comspec: Option<&str>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<OsString>> {
         match self {
             Self::Homebrew => Some(vec!["brew".into(), "upgrade".into(), "bitty".into()]),
             Self::Scoop => {
-                if let Some(path) = tool_path.filter(|path| is_batch_shim(path)) {
-                    let shell = comspec
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or("cmd.exe");
-                    Some(vec![
-                        shell.to_string(),
-                        "/d".into(),
-                        "/c".into(),
-                        path.to_string_lossy().into_owned(),
-                        "update".into(),
-                        "bitty".into(),
-                    ])
-                } else {
-                    Some(vec!["scoop".into(), "update".into(), "bitty".into()])
-                }
+                let program = tool_path.map_or_else(
+                    || OsString::from("scoop"),
+                    |path| path.as_os_str().to_os_string(),
+                );
+                Some(vec![program, "update".into(), "bitty".into()])
             }
             Self::Aur => Some(vec![
-                helper.unwrap_or("yay").to_string(),
+                OsString::from(helper.unwrap_or("yay")),
                 "-S".into(),
                 "--noconfirm".into(),
                 "bitty".into(),
@@ -426,13 +419,6 @@ fn process_env(key: &str) -> Option<String> {
 /// Default Windows `PATHEXT` list used when the variable is unset or empty.
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
-/// Returns `true` when `path` has a Windows batch shim extension (`.cmd` or `.bat`).
-fn is_batch_shim(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-}
-
 /// Parses a semicolon-separated `PATHEXT` value into candidate extensions.
 fn parse_pathext(pathext: Option<&str>) -> Vec<String> {
     let raw = pathext
@@ -441,7 +427,7 @@ fn parse_pathext(pathext: Option<&str>) -> Vec<String> {
     let extensions: Vec<String> = raw
         .split(';')
         .map(str::trim)
-        .filter(|ext| !ext.is_empty())
+        .filter(|ext| !ext.trim_start_matches('.').is_empty())
         .map(|ext| {
             if ext.starts_with('.') {
                 ext.to_string()
@@ -532,13 +518,16 @@ fn is_regular_file(path: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    if !is_regular_file(path) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
@@ -2070,17 +2059,8 @@ fn delegate(probe: &Probe<'_>, detection: &Detection, dry_run: bool, yes: bool) 
     } else {
         None
     };
-    let comspec = if cfg!(windows) {
-        probe.env_value("COMSPEC")
-    } else {
-        None
-    };
     let argv = channel
-        .delegated_argv(
-            detection.helper.as_deref(),
-            tool_path.as_deref(),
-            comspec.as_deref(),
-        )
+        .delegated_argv(detection.helper.as_deref(), tool_path.as_deref())
         .ok_or_else(|| {
             Failure::new(
                 EXIT_GENERIC,
@@ -2091,7 +2071,10 @@ fn delegate(probe: &Probe<'_>, detection: &Detection, dry_run: bool, yes: bool) 
         .args(&argv[1..])
         .status()
         .map_err(|error| {
-            Failure::new(EXIT_GENERIC, format!("cannot run `{}`: {error}", argv[0]))
+            Failure::new(
+                EXIT_GENERIC,
+                format!("cannot run `{}`: {error}", argv[0].to_string_lossy()),
+            )
         })?;
     if status.success() {
         println!("{command} completed");
@@ -2940,6 +2923,19 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
             Some(scoop_cmd.clone())
         );
 
+        // Bare dot entries (`"."`, `" . "`, `".."`) are ignored so `scoop.`
+        // never normalizes to extensionless `scoop` on NTFS.
+        assert_eq!(parse_pathext(Some(".; . ;..")), parse_pathext(None));
+        assert_eq!(
+            which_in_platform(
+                "scoop",
+                std::slice::from_ref(&shims),
+                Some(".; . ;.."),
+                true
+            ),
+            Some(scoop_exe.clone())
+        );
+
         // Empty/delimiter-only PATHEXT falls back to default `.COM;.EXE;.BAT;.CMD`.
         assert_eq!(
             which_in_platform("scoop", std::slice::from_ref(&shims), Some(";;;"), true),
@@ -2969,53 +2965,28 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
     }
 
     #[test]
-    fn delegated_argv_wraps_windows_batch_shims_with_comspec() {
-        let shim = Path::new("scoop.cmd");
-        let custom_shell = "custom-cmd.exe";
+    fn delegated_argv_invokes_resolved_scoop_shim_directly() {
+        let cmd_shim = Path::new("scoop.cmd");
         assert_eq!(
-            Channel::Scoop.delegated_argv(None, Some(shim), Some(custom_shell)),
-            Some(vec![
-                custom_shell.to_string(),
-                "/d".into(),
-                "/c".into(),
-                "scoop.cmd".into(),
-                "update".into(),
-                "bitty".into(),
-            ])
+            Channel::Scoop.delegated_argv(None, Some(cmd_shim)),
+            Some(vec!["scoop.cmd".into(), "update".into(), "bitty".into()])
         );
 
-        // Missing or empty COMSPEC falls back to `cmd.exe`.
         let bat_shim = Path::new("SCOOP.BAT");
         assert_eq!(
-            Channel::Scoop.delegated_argv(None, Some(bat_shim), None),
-            Some(vec![
-                "cmd.exe".into(),
-                "/d".into(),
-                "/c".into(),
-                "SCOOP.BAT".into(),
-                "update".into(),
-                "bitty".into(),
-            ])
-        );
-        assert_eq!(
-            Channel::Scoop.delegated_argv(None, Some(shim), Some("")),
-            Some(vec![
-                "cmd.exe".into(),
-                "/d".into(),
-                "/c".into(),
-                "scoop.cmd".into(),
-                "update".into(),
-                "bitty".into(),
-            ])
+            Channel::Scoop.delegated_argv(None, Some(bat_shim)),
+            Some(vec!["SCOOP.BAT".into(), "update".into(), "bitty".into()])
         );
 
-        // Non-batch executables and Unix (`None`) keep direct invocation.
+        let exe_shim = Path::new("scoop.exe");
         assert_eq!(
-            Channel::Scoop.delegated_argv(None, Some(Path::new("scoop.exe")), Some(custom_shell)),
-            Some(vec!["scoop".into(), "update".into(), "bitty".into()])
+            Channel::Scoop.delegated_argv(None, Some(exe_shim)),
+            Some(vec!["scoop.exe".into(), "update".into(), "bitty".into()])
         );
+
+        // Unix (no Windows shim override) falls back to bare `scoop`.
         assert_eq!(
-            Channel::Scoop.delegated_argv(None, None, None),
+            Channel::Scoop.delegated_argv(None, None),
             Some(vec!["scoop".into(), "update".into(), "bitty".into()])
         );
     }

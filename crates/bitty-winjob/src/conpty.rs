@@ -16,16 +16,25 @@
 //! console as an RAII [`PseudoConsole`](crate::ffi::PseudoConsole) closed
 //! with `ClosePseudoConsole`.
 
-use std::ffi::{OsStr, OsString};
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::io;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt as _;
+#[cfg(windows)]
 use std::os::windows::io::{AsHandle as _, OwnedHandle};
+#[cfg(windows)]
 use std::path::Path;
 
+#[cfg(windows)]
 use crate::ffi;
+#[cfg(windows)]
 use crate::job::{JobMember, JobObject};
 
 /// Everything a ConPTY spawn needs, borrowed across the call.
+#[cfg(windows)]
 pub struct ChildSpec<'a> {
     /// Program plus argument vector (direct argv, never a shell).
     pub program: &'a OsStr,
@@ -48,27 +57,35 @@ pub struct ChildSpec<'a> {
 ///
 /// The spawn splits into a [`ConPtyMaster`] (console plus I/O) and a
 /// [`ConPtyChild`] (process), mirroring the `bitty-pty` session halves.
+#[cfg(windows)]
 pub struct ConPtyMaster {
-    console: ffi::PseudoConsole,
     /// Master write end (bitty writes here); taken once by the writer half.
+    /// Declared before `console` so it drops before `ClosePseudoConsole`.
     input: Option<OwnedHandle>,
     /// Master read end (bitty reads here); taken once by the reader half.
+    /// Declared before `console` so it drops before `ClosePseudoConsole`,
+    /// letting `conhost.exe` observe broken-pipe instead of blocking on an
+    /// undrained output pipe.
     output: Option<OwnedHandle>,
+    console: ffi::PseudoConsole,
 }
 
 /// The process half of a [`ConPtyMaster`] spawn.
+#[cfg(windows)]
 pub struct ConPtyChild {
     /// Full-access process handle from `CreateProcessW`.
     process: OwnedHandle,
     pid: u32,
 }
 
+#[cfg(windows)]
 impl std::fmt::Debug for ConPtyMaster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConPtyMaster").finish_non_exhaustive()
     }
 }
 
+#[cfg(windows)]
 impl std::fmt::Debug for ConPtyChild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConPtyChild")
@@ -77,6 +94,7 @@ impl std::fmt::Debug for ConPtyChild {
     }
 }
 
+#[cfg(windows)]
 impl ConPtyMaster {
     /// Spawns `spec` attached to a fresh pseudo-console and placed in `job`
     /// atomically at creation. Buffers are built first so invalid input
@@ -105,8 +123,16 @@ impl ConPtyMaster {
         // as `portable-pty` 0.9): the passed ends close now.
         drop(input_read);
         drop(output_write);
+        // Bundle the pipes ahead of `console` immediately so any subsequent
+        // error path drops `input` and `output` before `ClosePseudoConsole`
+        // (Rust drops struct fields in declaration order, unlike locals).
+        let master = Self {
+            input: Some(input_write),
+            output: Some(output_read),
+            console,
+        };
         let mut attributes = ffi::AttributeList::new(2)?;
-        attributes.set_pseudo_console(&console)?;
+        attributes.set_pseudo_console(&master.console)?;
         attributes.set_job(job.as_handle())?;
         let spawned = ffi::spawn_conpty(
             &mut command_line,
@@ -114,11 +140,6 @@ impl ConPtyMaster {
             current_directory.as_deref(),
             &attributes,
         )?;
-        let master = Self {
-            console,
-            input: Some(input_write),
-            output: Some(output_read),
-        };
         let child = ConPtyChild {
             process: spawned.process,
             pid: spawned.pid,
@@ -166,6 +187,7 @@ impl ConPtyMaster {
     }
 }
 
+#[cfg(windows)]
 impl ConPtyChild {
     /// Process id of the child.
     #[must_use]
@@ -225,6 +247,7 @@ impl ConPtyChild {
 /// rust-subprocess `ArgvQuote`). The result is NUL-terminated; the kernel
 /// may modify the buffer while parsing, so the caller passes it by unique
 /// borrow.
+#[cfg(windows)]
 fn build_command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     if program.is_empty() {
         return Err(io::Error::new(
@@ -246,6 +269,7 @@ fn build_command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>
 /// `CommandLineToArgvW`. An argument without spaces travels verbatim unless
 /// it ends in a backslash: quoting it (and doubling the trailing run below)
 /// keeps a consumer-appended closing quote from being escaped.
+#[cfg(windows)]
 fn append_quoted(arg: &OsStr, command_line: &mut Vec<u16>) -> io::Result<()> {
     let wide: Vec<u16> = arg.encode_wide().collect();
     if wide.contains(&0) {
@@ -297,19 +321,71 @@ fn append_quoted(arg: &OsStr, command_line: &mut Vec<u16>) -> io::Result<()> {
 
 /// Builds the `CREATE_UNICODE_ENVIRONMENT` block (`key=value\0` entries plus
 /// a final `\0`) from the resolved environment. Keys must be non-empty and
-/// free of `=` and NUL; values free of NUL.
+/// free of `=` and NUL; values free of NUL. Entries are sorted alphabetically
+/// by case-insensitive Unicode uppercase key order and deduplicated with
+/// last-wins semantics as required by `CreateProcessW`.
 ///
-/// Stays fail-closed on purpose: the caller (`bitty-pty`'s Windows backend)
-/// pre-sanitizes ambient inherited entries (issue #1801: hostile keys are
-/// skipped with a logged count and the spawn proceeds with the rest), so
-/// anything still malformed here is a programming error in an explicit
-/// entry — which must fail loudly instead of silently dropping caller
+/// Stays fail-closed on purpose: entries arrive pre-split as `(key, value)`
+/// tuples and the caller (`bitty-pty`'s Windows backend) pre-sanitizes
+/// ambient inherited entries (issue #1801: hostile keys including per-drive
+/// `=C:` entries are skipped with a logged count and the spawn proceeds with
+/// the rest), so anything still malformed here is a programming error in an
+/// explicit entry — which must fail loudly instead of silently dropping caller
 /// intent.
+#[cfg(windows)]
 fn build_environment_block(env: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-    let mut block = Vec::new();
+    let mut pairs = Vec::with_capacity(env.len());
     for (key, value) in env {
         let key = wide_field(key, "environment key")?;
         let value = wide_field(value, "environment value")?;
+        pairs.push((key, value));
+    }
+    assemble_environment_block(&pairs)
+}
+
+/// Computes the locale-independent case-insensitive sort key for a UTF-16
+/// environment variable name using Unicode uppercase folding (matching
+/// Windows ordinal comparison, where `'_'` `0x5F` sorts after `'Z'` `0x5A`).
+/// Unpaired surrogates are preserved verbatim.
+#[cfg(any(windows, test))]
+fn env_sort_key(key: &[u16]) -> Vec<u16> {
+    let mut folded = Vec::with_capacity(key.len());
+    let mut buf = [0u16; 2];
+    for decoded in char::decode_utf16(key.iter().copied()) {
+        match decoded {
+            Ok(ch) => {
+                for upper in ch.to_uppercase() {
+                    folded.extend_from_slice(upper.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    folded
+}
+
+/// Validates, sorts case-insensitively (Unicode uppercase order), deduplicates
+/// (last-wins), and encodes pre-split UTF-16 `(key, value)` pairs into a
+/// double-NUL-terminated `CREATE_UNICODE_ENVIRONMENT` block.
+///
+/// Every entry is validated before deduplication so a malformed earlier entry
+/// is never silently shadowed by a later valid duplicate with the same key.
+#[cfg(any(windows, test))]
+fn assemble_environment_block(entries: &[(Vec<u16>, Vec<u16>)]) -> io::Result<Vec<u16>> {
+    let mut keyed = Vec::with_capacity(entries.len());
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if key.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment key must not contain NUL",
+            ));
+        }
+        if value.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment value must not contain NUL",
+            ));
+        }
         if key.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -322,9 +398,31 @@ fn build_environment_block(env: &[(OsString, OsString)]) -> io::Result<Vec<u16>>
                 "environment key must not contain '='",
             ));
         }
-        block.extend_from_slice(&key);
+        keyed.push((env_sort_key(key), index, key.as_slice(), value.as_slice()));
+    }
+
+    // Sort by (folded_key, original_index): equal keys become adjacent with
+    // the last entry at the end of each run.
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut block = Vec::new();
+    let mut prev_sort_key: Option<&[u16]> = None;
+    let mut deduped: Vec<(&[u16], &[u16])> = Vec::with_capacity(keyed.len());
+    for (sort_key, _, key, value) in &keyed {
+        if prev_sort_key == Some(sort_key.as_slice()) {
+            if let Some(slot) = deduped.last_mut() {
+                *slot = (*key, *value);
+            }
+        } else {
+            deduped.push((*key, *value));
+            prev_sort_key = Some(sort_key.as_slice());
+        }
+    }
+
+    for (key, value) in deduped {
+        block.extend_from_slice(key);
         block.push('=' as u16);
-        block.extend_from_slice(&value);
+        block.extend_from_slice(value);
         block.push(0);
     }
     if block.is_empty() {
@@ -338,6 +436,7 @@ fn build_environment_block(env: &[(OsString, OsString)]) -> io::Result<Vec<u16>>
 
 /// Encodes one environment field, refusing NUL (which would truncate the
 /// block at the kernel).
+#[cfg(windows)]
 fn wide_field(field: &OsStr, what: &'static str) -> io::Result<Vec<u16>> {
     let wide: Vec<u16> = field.encode_wide().collect();
     if wide.contains(&0) {
@@ -352,6 +451,7 @@ fn wide_field(field: &OsStr, what: &'static str) -> io::Result<Vec<u16>> {
 /// Encodes the working directory (`None` inherits the caller's). A set but
 /// empty or NUL-carrying path is refused instead of surprising
 /// `CreateProcessW` (which would fail or inherit).
+#[cfg(windows)]
 fn build_current_directory(cwd: Option<&Path>) -> io::Result<Option<Vec<u16>>> {
     let Some(dir) = cwd else {
         return Ok(None);
@@ -374,6 +474,90 @@ fn build_current_directory(cwd: Option<&Path>) -> io::Result<Option<Vec<u16>>> {
 }
 
 #[cfg(test)]
+mod env_block_tests {
+    use super::*;
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn pair(key: &str, value: &str) -> (Vec<u16>, Vec<u16>) {
+        (utf16(key), utf16(value))
+    }
+
+    #[test]
+    fn sorts_case_insensitively_in_uppercase_ordinal_order() {
+        let block = assemble_environment_block(&[
+            pair("zeta", "3"),
+            pair("FOO_BAR", "2"),
+            pair("Alpha", "1"),
+            pair("FOOBAR", "4"),
+        ])
+        .expect("block");
+        let text = String::from_utf16(&block).expect("utf16");
+        // In Windows ordinal uppercase comparison, 'B' (0x42) < '_' (0x5F).
+        assert_eq!(text, "Alpha=1\0FOOBAR=4\0FOO_BAR=2\0zeta=3\0\0");
+    }
+
+    #[test]
+    fn deduplicates_case_insensitively_with_last_wins() {
+        let block = assemble_environment_block(&[
+            pair("Path", "first"),
+            pair("TERM", "xterm"),
+            pair("PATH", "second"),
+            pair("path", "third"),
+        ])
+        .expect("block");
+        let text = String::from_utf16(&block).expect("utf16");
+        assert_eq!(text, "path=third\0TERM=xterm\0\0");
+    }
+
+    #[test]
+    fn deduplicates_unicode_case_variants_last_wins() {
+        let block =
+            assemble_environment_block(&[pair("äkey", "old"), pair("ÄKEY", "new")]).expect("block");
+        let text = String::from_utf16(&block).expect("utf16");
+        assert_eq!(text, "ÄKEY=new\0\0");
+    }
+
+    #[test]
+    fn empty_input_is_double_nul_terminated() {
+        let block = assemble_environment_block(&[]).expect("block");
+        assert_eq!(block, vec![0, 0]);
+    }
+
+    #[test]
+    fn rejects_empty_equals_drive_style_and_nul_entries() {
+        for entry in [
+            pair("", "v"),
+            pair("A=B", "v"),
+            pair("=C:", "C:\\dir"),
+            (vec!['K' as u16, 0], utf16("v")),
+            (utf16("K"), vec!['v' as u16, 0]),
+        ] {
+            let error = assemble_environment_block(&[entry]).expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn invalid_earlier_entry_is_not_shadowed_by_later_duplicate() {
+        let error =
+            assemble_environment_block(&[(utf16("KEY"), vec!['b' as u16, 0]), pair("key", "good")])
+                .expect_err("earlier NUL must still fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn unpaired_surrogate_sorts_without_panicking() {
+        let block = assemble_environment_block(&[(vec![0xD800], utf16("s")), pair("A", "1")])
+            .expect("block");
+        assert!(block.ends_with(&[0, 0]));
+        assert!(block.starts_with(&utf16("A=1\0")));
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use std::os::windows::ffi::OsStringExt as _;
 

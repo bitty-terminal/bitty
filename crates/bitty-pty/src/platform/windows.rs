@@ -169,14 +169,12 @@ fn resolved_env(config: &SpawnConfig) -> Vec<(OsString, OsString)> {
         env.retain(|(existing, _)| !keys_equal(existing, key));
     }
     // Explicit builder entries override the (sanitized) inherited environment.
+    // Remove every case-variant duplicate before pushing so an extra inherited
+    // duplicate cannot shadow the override when `bitty-winjob` sorts and
+    // deduplicates last-wins for `CreateProcessW`.
     for (key, value) in &config.env {
-        match env
-            .iter_mut()
-            .find(|(existing, _)| keys_equal(existing, key))
-        {
-            Some(slot) => slot.1.clone_from(value),
-            None => env.push((key.clone(), value.clone())),
-        }
+        env.retain(|(existing, _)| !keys_equal(existing, key));
+        env.push((key.clone(), value.clone()));
     }
     env
 }

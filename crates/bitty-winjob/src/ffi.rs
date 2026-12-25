@@ -325,12 +325,12 @@ fn win32_code(code: u32) -> i32 {
 // UTF-16 slices that outlive the call.
 // ---------------------------------------------------------------------------
 
-/// Pseudo-console flags matching the battle-tested `portable-pty` 0.9
-/// selection: inherit the cursor, apply the resize quirk, and use Win32
-/// input mode. `windows-sys` 0.61 names only the first, so the other two
-/// are spelled out from the Windows SDK (`WinConTypes.h`):
-/// `PSEUDOCONSOLE_RESIZE_QUIRK = 0x2`, `PSEUDOCONSOLE_WIN32_INPUT_MODE = 0x4`.
-const PSEUDO_CONSOLE_FLAGS: u32 = PSEUDOCONSOLE_INHERIT_CURSOR | 0x2 | 0x4;
+/// Pseudo-console flags selected from the Windows SDK (`WinConTypes.h`):
+/// `PSEUDOCONSOLE_INHERIT_CURSOR` and `PSEUDOCONSOLE_RESIZE_QUIRK` (`0x2`,
+/// unnamed in `windows-sys` 0.61). `PSEUDOCONSOLE_WIN32_INPUT_MODE` (`0x4`) is
+/// intentionally omitted until `CSI ? 9001 h/l` and Win32 input encoding are
+/// implemented.
+const PSEUDO_CONSOLE_FLAGS: u32 = PSEUDOCONSOLE_INHERIT_CURSOR | 0x2;
 
 /// An open pseudo-console. Closed with `ClosePseudoConsole` on drop — never
 /// `CloseHandle`, which would leak the console object.

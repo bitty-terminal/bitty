@@ -50,7 +50,7 @@
 #[allow(unsafe_code)]
 mod ffi;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod conpty;
 
 #[cfg(any(windows, test))]

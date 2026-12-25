@@ -474,7 +474,9 @@ fn has_pathext(tool: &str, extensions: &[String]) -> bool {
 /// interpreter-only script extensions that `Command::new` cannot spawn
 /// directly. Also checks the ASCII-lowercased extension when the exact casing
 /// misses so uppercase `PATHEXT` defaults match lowercase shims (e.g.
-/// `scoop.cmd`) on case-sensitive filesystems during tests.
+/// `scoop.cmd`) on case-sensitive filesystems during tests, and falls back to
+/// `{tool}.exe` when `PATHEXT` omits `.EXE` (matching Windows `CreateProcessW`
+/// / `SearchPathW`).
 fn find_windows_candidate(dir: &Path, tool: &str, extensions: &[String]) -> Option<PathBuf> {
     if has_pathext(tool, extensions)
         && Path::new(tool)
@@ -501,6 +503,18 @@ fn find_windows_candidate(dir: &Path, tool: &str, extensions: &[String]) -> Opti
             if is_regular_file(&lower_candidate) {
                 return Some(lower_candidate);
             }
+        }
+    }
+    // Windows `CreateProcessW` / `SearchPathW` always try `.exe` even when
+    // `%PATHEXT%` omits `.EXE`, without ever selecting an extensionless file.
+    if !extensions.iter().any(|ext| {
+        ext.strip_prefix('.')
+            .unwrap_or(ext)
+            .eq_ignore_ascii_case("exe")
+    }) {
+        let exe_candidate = dir.join(format!("{tool}.exe"));
+        if is_regular_file(&exe_candidate) {
+            return Some(exe_candidate);
         }
     }
     None
@@ -3027,10 +3041,6 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
             &scoop_cmd,
         );
         assert_eq!(
-            which_in_platform("scoop", std::slice::from_ref(&shims), Some(".PS1"), true),
-            None
-        );
-        assert_eq!(
             which_in_platform(
                 "scoop.ps1",
                 std::slice::from_ref(&shims),
@@ -3038,6 +3048,25 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
                 true,
             ),
             None
+        );
+
+        let ps1_only = scratch.join("ps1-only");
+        std::fs::create_dir_all(&ps1_only).expect("ps1-only dir");
+        std::fs::write(ps1_only.join("scoop.ps1"), b"Write-Output ok\r\n")
+            .expect("write ps1-only scoop.ps1");
+        assert_eq!(
+            which_in_platform("scoop", std::slice::from_ref(&ps1_only), Some(".PS1"), true),
+            None
+        );
+
+        // `.exe` fallback still applies when `PATHEXT` omits `.EXE`.
+        let exe_only = scratch.join("exe-only");
+        std::fs::create_dir_all(&exe_only).expect("exe-only dir");
+        let fallback_exe = exe_only.join("scoop.exe");
+        std::fs::write(&fallback_exe, b"exe").expect("write fallback scoop.exe");
+        assert_win_match(
+            which_in_platform("scoop", std::slice::from_ref(&exe_only), Some(".CMD"), true),
+            &fallback_exe,
         );
     }
 

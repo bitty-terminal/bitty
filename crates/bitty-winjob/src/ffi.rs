@@ -4,8 +4,10 @@
 //! # Boundary rules (audited in the [evidence-matrix R-018 row](https://github.com/bitty-terminal/bitty-docs/blob/main/docs/security/evidence-matrix.md))
 //!
 //! - Inputs are only pids, exit codes, and handles this module created and
-//!   owns as [`OwnedHandle`] (or borrows through [`BorrowedHandle`]); there
-//!   is no parsing and no caller-controlled buffer.
+//!   owns as [`OwnedHandle`] (or borrows through [`BorrowedHandle`]), plus
+//!   crate-private bounded slices (`&mut [u16]`, `&mut [INPUT_RECORD]`) passed
+//!   by the console input helpers; there is no parsing and no arbitrary
+//!   caller-controlled buffer.
 //! - Every out-parameter is a `#[repr(C)]` `windows-sys` struct living on
 //!   this function's stack, passed with its exact `size_of` length (or its
 //!   `dwSize` field preset), so the kernel never writes past it.
@@ -32,6 +34,7 @@ use std::os::windows::io::{
     AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle, RawHandle,
 };
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FALSE, HANDLE, INVALID_HANDLE_VALUE, S_OK,
@@ -40,8 +43,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CONSOLE_SCREEN_BUFFER_INFO, COORD, ClosePseudoConsole,
     CreatePseudoConsole, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, HPCON,
-    INPUT_RECORD, KEY_EVENT, PSEUDOCONSOLE_INHERIT_CURSOR, PeekConsoleInputW, ResizePseudoConsole,
-    STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetStdHandle,
+    INPUT_RECORD, KEY_EVENT, PSEUDOCONSOLE_INHERIT_CURSOR, PeekConsoleInputW, ReadConsoleInputW,
+    ReadConsoleW, ResizePseudoConsole, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleMode, SetStdHandle,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -718,24 +722,193 @@ pub(crate) fn set_console_mode(which: STD_HANDLE, mode: u32) -> io::Result<()> {
     check(unsafe { SetConsoleMode(GetStdHandle(which), mode) })
 }
 
-/// Blocks at most `timeout_ms` until console input is ready.
+/// Maximum queue records inspected/discarded per peek batch while waiting
+/// for a key-down record.
+const PEEK_RECORDS: usize = 16;
+
+/// True when `record` is an actionable (non-modifier) key-down event.
 ///
-/// A console input handle is a waitable object that is signaled when input
-/// is available; the timeout bounds the wait so a picker can repaint.
+/// Modifier-only key-downs (Shift/Ctrl/Alt, generic and left/right) emit no
+/// bytes in VT input mode; excluding them prevents bare-Esc cancellation from
+/// blocking on `ReadConsoleW`. Does not require a non-zero `uChar`, since arrow
+/// and other VT keys can carry no Unicode character.
+fn is_key_press(record: &INPUT_RECORD) -> bool {
+    if u32::from(record.EventType) != KEY_EVENT {
+        return false;
+    }
+    // SAFETY: `EventType == KEY_EVENT` means the union's `KeyEvent` arm is
+    // the one the kernel filled.
+    let key = unsafe { record.Event.KeyEvent };
+    crate::console::is_actionable_key_event(key.bKeyDown != 0, key.wVirtualKeyCode)
+}
+
+/// Peeks up to `records.len()` queued console input records without removing
+/// them. Returns `Some(count)` on success, or `None` on failure.
+fn peek_console_records(handle: HANDLE, records: &mut [INPUT_RECORD]) -> Option<usize> {
+    let mut read = 0u32;
+    let count = u32::try_from(records.len()).unwrap_or(u32::MAX);
+    // SAFETY: `records` is a live writable slice of `count` `INPUT_RECORD`s;
+    // the kernel writes at most `count` entries; `handle` is borrowed for
+    // the call and never closed here.
+    let ok = unsafe { PeekConsoleInputW(handle, records.as_mut_ptr(), count, &raw mut read) };
+    if ok == 0 {
+        return None;
+    }
+    Some(usize::try_from(read).unwrap_or(0).min(records.len()))
+}
+
+/// Reads and removes up to `records.len()` queued console input records.
+/// Returns the number consumed, or `0` on failure.
+fn consume_console_records(handle: HANDLE, records: &mut [INPUT_RECORD]) -> usize {
+    let mut read = 0u32;
+    let count = u32::try_from(records.len()).unwrap_or(u32::MAX);
+    // SAFETY: `records` is a live writable slice of `count` `INPUT_RECORD`s;
+    // the kernel writes at most `count` entries; `handle` is borrowed for
+    // the call and never closed here.
+    let ok = unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), count, &raw mut read) };
+    if ok == 0 {
+        return 0;
+    }
+    usize::try_from(read).unwrap_or(0).min(records.len())
+}
+
+/// Reads up to `buf.len()` UTF-16 code units from the console input stream.
+///
+/// With `ENABLE_VIRTUAL_TERMINAL_INPUT` active, `ReadConsoleW` delivers
+/// arrow/Home/End/Delete keys as complete ANSI escape sequences while still
+/// decoding Unicode input independently of the console input code page.
+pub(crate) fn read_console_utf16(buf: &mut [u16]) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    // SAFETY: `GetStdHandle` only reads the process handle-table entry.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "console input handle unavailable",
+        ));
+    }
+    let mut read = 0u32;
+    let max_chars = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: `buf` is a live writable UTF-16 slice holding `max_chars`
+    // `u16` slots; `read` is a writable `u32` on this stack frame;
+    // `pInputControl` is NULL (documented valid). The kernel writes at most
+    // `max_chars` UTF-16 units.
+    check(unsafe {
+        ReadConsoleW(
+            handle,
+            buf.as_mut_ptr().cast(),
+            max_chars,
+            &raw mut read,
+            ptr::null(),
+        )
+    })?;
+    Ok(usize::try_from(read).unwrap_or(0).min(buf.len()))
+}
+
+/// Observes whether an actionable key-down record is queued within
+/// `timeout_ms` without removing any console input records.
+///
+/// Safe without exclusive reader ownership. If non-actionable records occupy
+/// the front of the queue (keeping the handle signaled), returns `false`
+/// immediately instead of spinning or discarding another reader's events.
 pub(crate) fn wait_for_console_input(timeout_ms: u32) -> bool {
-    // SAFETY: `GetStdHandle` only reads the process handle-table entry;
-    // `WaitForSingleObject` on a console input handle has no out-parameter and
-    // never takes ownership of the handle.
+    // SAFETY: `GetStdHandle` only reads the process handle-table entry.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return false;
     }
-    // SAFETY: `handle` came from `GetStdHandle` above and is used only for
-    // this wait; no other thread can close it.
-    matches!(
-        unsafe { WaitForSingleObject(handle, timeout_ms) },
-        WAIT_OBJECT_0
-    )
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let mut records = [console_input_record(); PEEK_RECORDS];
+    loop {
+        let Some(peeked) = peek_console_records(handle, &mut records) else {
+            return false;
+        };
+        if records.iter().take(peeked).any(is_key_press) {
+            return true;
+        }
+        if peeked > 0 {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let wait_ms = u32::try_from(remaining.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        // SAFETY: `handle` came from `GetStdHandle` above and is used only
+        // for this wait; no other thread can close it.
+        if !matches!(
+            unsafe { WaitForSingleObject(handle, wait_ms) },
+            WAIT_OBJECT_0
+        ) {
+            return false;
+        }
+    }
+}
+
+/// Exclusive-reader wait that blocks at most `timeout_ms` until an actionable
+/// key-down console record is queued, discarding leading non-actionable
+/// records so the console handle does not spin signaled.
+///
+/// **Requires exclusive console reader ownership** (held by
+/// [`crate::console::PickerConsoleGuard`]). Fails closed (`false`) if either
+/// `PeekConsoleInputW` or `ReadConsoleInputW` fails, or once `deadline` passes.
+pub(crate) fn wait_for_console_key_press(timeout_ms: u32) -> bool {
+    // SAFETY: `GetStdHandle` only reads the process handle-table entry.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let mut records = [console_input_record(); PEEK_RECORDS];
+    let mut flags = [false; PEEK_RECORDS];
+    loop {
+        let Some(peeked) = peek_console_records(handle, &mut records) else {
+            return false;
+        };
+        for (flag, record) in flags.iter_mut().zip(records.iter()).take(peeked) {
+            *flag = is_key_press(record);
+        }
+        match crate::console::classify_wait_batch(&flags[..peeked]) {
+            crate::console::WaitBatchAction::Ready { consume_leading: 0 } => {
+                return true;
+            }
+            crate::console::WaitBatchAction::Ready { consume_leading } => {
+                if consume_console_records(handle, &mut records[..consume_leading]) == 0 {
+                    return false;
+                }
+                return true;
+            }
+            crate::console::WaitBatchAction::DropNoise { count } => {
+                if consume_console_records(handle, &mut records[..count]) == 0 {
+                    return false;
+                }
+                if timeout_ms == 0 || Instant::now() >= deadline {
+                    return false;
+                }
+                continue;
+            }
+            crate::console::WaitBatchAction::Wait => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let wait_ms = u32::try_from(remaining.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        // SAFETY: `handle` came from `GetStdHandle` above and is used only
+        // for this wait; no other thread can close it.
+        if !matches!(
+            unsafe { WaitForSingleObject(handle, wait_ms) },
+            WAIT_OBJECT_0
+        ) {
+            return false;
+        }
+    }
 }
 
 /// Whether a queued console record will hand the next read a character.
@@ -746,35 +919,16 @@ pub(crate) fn wait_for_console_input(timeout_ms: u32) -> bool {
 /// window of the queue and requires a key-down record; anything deeper than
 /// the window keeps the caller's bounded wait.
 pub(crate) fn console_has_key_press() -> bool {
-    /// Queue records inspected per peek. A pending key press is normally the
-    /// first record; the window only needs to skip a few stale releases.
-    const PEEK_RECORDS: usize = 16;
-    let mut records = [console_input_record(); PEEK_RECORDS];
-    let mut read = 0u32;
-    // SAFETY: `records` is a live array of `PEEK_RECORDS` `INPUT_RECORD`s and
-    // the kernel writes at most that many entries into it; the standard input
-    // handle is only queried and never closed here.
-    let ok = unsafe {
-        PeekConsoleInputW(
-            GetStdHandle(STD_INPUT_HANDLE),
-            records.as_mut_ptr(),
-            u32::try_from(PEEK_RECORDS).unwrap_or(u32::MAX),
-            &raw mut read,
-        )
-    };
-    if ok == 0 {
+    // SAFETY: `GetStdHandle` only reads the process handle-table entry.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return false;
     }
-    records
-        .iter()
-        .take(usize::try_from(read).unwrap_or(0))
-        // SAFETY: `EventType == KEY_EVENT` means the union's `KeyEvent` arm is
-        // the one the kernel filled; key-down is the only record a
-        // non-line-mode read turns into bytes.
-        .any(|record| {
-            u32::from(record.EventType) == KEY_EVENT
-                && unsafe { record.Event.KeyEvent.bKeyDown } != 0
-        })
+    let mut records = [console_input_record(); PEEK_RECORDS];
+    let Some(peeked) = peek_console_records(handle, &mut records) else {
+        return false;
+    };
+    records.iter().take(peeked).any(is_key_press)
 }
 
 /// A zeroed console `INPUT_RECORD` for the peek buffer.

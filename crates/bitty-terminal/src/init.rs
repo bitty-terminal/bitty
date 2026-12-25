@@ -2213,7 +2213,7 @@ pub(crate) fn init_read_line_with_history(
 /// pollute recall).
 ///
 /// Retained for the bare-input contract and the output-error test; the
-/// interactive wizard now prompts through [`init_ask_option`].
+/// interactive wizard now prompts through [`init_ask_option_with_input`].
 #[allow(dead_code)]
 pub(crate) fn init_ask<T>(
     input: &mut dyn std::io::BufRead,
@@ -2332,7 +2332,7 @@ enum InitOptionNav {
     Down,
 }
 
-/// Detects one pure navigation input for [`init_ask_option`].
+/// Detects one pure navigation input for [`init_ask_option_with_input`].
 ///
 /// `j`/`J` move down, `k`/`K` move up; a raw line that is exactly one
 /// `ESC`-led sequence mapping to Up/Down via [`init_parse_escape_at`]
@@ -2583,8 +2583,8 @@ fn init_stdin_wait_blocking(_input: &mut dyn std::io::BufRead) -> bool {
 /// surfaces as `WouldBlock`: park in `poll` instead of spinning or (worse)
 /// mistaking a thinking user for EOF.
 ///
-/// (Dispatched on Unix and a live Windows console; other targets and headless
-/// runs only reach this through tests, hence the dead-code allowance.)
+/// (Used on Unix and by `BufRead` callers/tests; live Windows consoles read
+/// directly through `bitty_winjob::PickerConsoleGuard`.)
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn init_key_read_byte(input: &mut dyn std::io::BufRead) -> Option<u8> {
     let mut byte = [0u8; 1];
@@ -2598,6 +2598,171 @@ fn init_key_read_byte(input: &mut dyn std::io::BufRead) -> Option<u8> {
                 }
             }
             Err(_) => return None,
+        }
+    }
+}
+
+/// Queue of unread console bytes carried across consecutive `bitty init`
+/// prompts so a multi-character `ReadConsoleW` refill never drops trailing
+/// input when a picker's temporary console-mode guard drops (bitty#3314).
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub(crate) struct InitPendingQueue(bitty_winjob::ConsoleInputQueue);
+
+#[cfg(windows)]
+impl InitPendingQueue {
+    pub(crate) fn as_slices(&self) -> (&[u8], &[u8]) {
+        self.0.as_slices()
+    }
+
+    pub(crate) fn consume(&mut self, amt: usize) {
+        self.0.consume(amt);
+    }
+
+    pub(crate) fn flush_pending(&mut self) {
+        self.0.flush_pending();
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Default)]
+pub(crate) struct InitPendingQueue(std::collections::VecDeque<u8>);
+
+#[cfg(not(windows))]
+impl InitPendingQueue {
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self(bytes.iter().copied().collect())
+    }
+
+    pub(crate) fn as_slices(&self) -> (&[u8], &[u8]) {
+        self.0.as_slices()
+    }
+
+    pub(crate) fn consume(&mut self, amt: usize) {
+        let drop_len = amt.min(self.0.len());
+        self.0.drain(..drop_len);
+    }
+
+    pub(crate) fn flush_pending(&mut self) {}
+}
+
+/// Shared prompt input wrapper that preserves unread decoded bytes across
+/// picker -> picker and picker -> line-input prompt boundaries (bitty#3314).
+///
+/// Implements [`std::io::Read`] and [`std::io::BufRead`] so line-input
+/// prompts consume buffered bytes before reading from `inner`. Standalone
+/// `CR` bytes (what VT-mode `ReadConsoleW` delivers for Enter) are normalized
+/// to `LF` during line-mode reads, while `CRLF` stays a single line ending.
+pub(crate) struct InitSessionInput<'a> {
+    inner: &'a mut dyn std::io::BufRead,
+    pending: InitPendingQueue,
+}
+
+impl<'a> InitSessionInput<'a> {
+    pub(crate) fn new(inner: &'a mut dyn std::io::BufRead) -> Self {
+        Self {
+            inner,
+            pending: InitPendingQueue::default(),
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn with_pending(inner: &'a mut dyn std::io::BufRead, bytes: &[u8]) -> Self {
+        Self {
+            inner,
+            pending: InitPendingQueue::from_bytes(bytes),
+        }
+    }
+}
+
+impl std::io::BufRead for InitSessionInput<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pending.as_slices().0.is_empty() {
+            // Transitioning from raw picker reads to line reads: surface any
+            // dangling high surrogate as U+FFFD before reading from `inner`.
+            self.pending.flush_pending();
+        }
+        let (front, back) = self.pending.as_slices();
+        if let Some(first) = front.first().copied() {
+            if first == b'\r' {
+                let next = front.get(1).or_else(|| back.first()).copied();
+                if next == Some(b'\n') {
+                    return Ok(&front[..1]);
+                }
+                return Ok(b"\n");
+            }
+            let end = front
+                .iter()
+                .position(|&b| b == b'\r')
+                .unwrap_or(front.len());
+            return Ok(&front[..end]);
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if !self.pending.as_slices().0.is_empty() {
+            self.pending.consume(amt);
+        } else {
+            self.inner.consume(amt);
+        }
+    }
+}
+
+impl std::io::Read for InitSessionInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = std::io::BufRead::fill_buf(self)?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+/// Single-byte key source for the interactive pickers.
+///
+/// Unix and headless tests read through a [`std::io::BufRead`] paired with a
+/// readiness probe; Windows live consoles read and wait through
+/// `bitty_winjob::PickerConsoleGuard` plus the session's shared
+/// `bitty_winjob::ConsoleInputQueue` so multi-byte VT sequences (arrows,
+/// Home/End/Delete) returned in one `ReadConsoleW` call are never stranded
+/// inside `StdinLock`'s hidden buffer or dropped across prompt boundaries
+/// (bitty#3314).
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+enum InitKeySource<'a> {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    BufRead {
+        input: &'a mut dyn std::io::BufRead,
+        wait_for_more: &'a mut dyn FnMut(&mut dyn std::io::BufRead) -> bool,
+    },
+    #[cfg(windows)]
+    WindowsConsole {
+        guard: &'a mut bitty_winjob::PickerConsoleGuard,
+        pending: &'a mut bitty_winjob::ConsoleInputQueue,
+    },
+}
+
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+impl InitKeySource<'_> {
+    fn read_byte(&mut self) -> Option<u8> {
+        match self {
+            Self::BufRead { input, .. } => init_key_read_byte(&mut **input),
+            #[cfg(windows)]
+            Self::WindowsConsole { guard, pending } => guard.read_key_byte(pending),
+        }
+    }
+
+    fn wait_for_more(&mut self) -> bool {
+        match self {
+            Self::BufRead {
+                input,
+                wait_for_more,
+            } => wait_for_more(&mut **input),
+            #[cfg(windows)]
+            Self::WindowsConsole { guard, pending } => {
+                guard.wait_for_key_byte(pending, u32::from(INIT_KEY_WAIT_MS))
+            }
         }
     }
 }
@@ -2897,7 +3062,7 @@ fn init_picker_submit<T>(
 }
 
 /// Asks one wizard step with single-keypress navigation (TTY picker behind
-/// [`init_ask_option`], #2136).
+/// [`init_ask_option_with_input`], #2136).
 ///
 /// Renders the same prompt, entries, marker, and hint as the line loop plus
 /// a `(typed: …)` line, then reads keys immediately (the caller holds the
@@ -2944,7 +3109,10 @@ pub(crate) fn init_picker_key_loop<T>(
     preview: Option<InitPickerPreviewLine<'_>>,
 ) -> Result<T, String> {
     init_picker_key_loop_impl(
-        input,
+        &mut InitKeySource::BufRead {
+            input,
+            wait_for_more,
+        },
         output,
         prompt,
         options,
@@ -2956,7 +3124,45 @@ pub(crate) fn init_picker_key_loop<T>(
         parse,
         history,
         inplace,
-        wait_for_more,
+        preview,
+    )
+}
+
+/// [`init_picker_key_loop`] backed directly by the live Windows console guard
+/// so multi-byte VT sequences never split across `StdinLock` and
+/// `PeekConsoleInputW` (bitty#3314).
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn init_picker_key_loop_console<T>(
+    console: &mut bitty_winjob::PickerConsoleGuard,
+    pending: &mut bitty_winjob::ConsoleInputQueue,
+    output: &mut dyn std::io::Write,
+    prompt: &str,
+    options: &[InitOptionItem],
+    default_index: usize,
+    color: bool,
+    numbered: bool,
+    parse: impl Fn(&str) -> Result<T, String>,
+    history: &mut Vec<String>,
+    inplace: bool,
+    preview: Option<InitPickerPreviewLine<'_>>,
+) -> Result<T, String> {
+    init_picker_key_loop_impl(
+        &mut InitKeySource::WindowsConsole {
+            guard: console,
+            pending,
+        },
+        output,
+        prompt,
+        options,
+        default_index,
+        None,
+        &mut || init_live_terminal_winsize(inplace),
+        color,
+        numbered,
+        parse,
+        history,
+        inplace,
         preview,
     )
 }
@@ -2980,7 +3186,10 @@ pub(crate) fn init_picker_key_loop_with_max_visible<T>(
     preview: Option<InitPickerPreviewLine<'_>>,
 ) -> Result<T, String> {
     init_picker_key_loop_impl(
-        input,
+        &mut InitKeySource::BufRead {
+            input,
+            wait_for_more,
+        },
         output,
         prompt,
         options,
@@ -2992,7 +3201,6 @@ pub(crate) fn init_picker_key_loop_with_max_visible<T>(
         parse,
         history,
         inplace,
-        wait_for_more,
         preview,
     )
 }
@@ -3017,7 +3225,10 @@ pub(crate) fn init_picker_key_loop_with_viewport<T>(
     preview: Option<InitPickerPreviewLine<'_>>,
 ) -> Result<T, String> {
     init_picker_key_loop_impl(
-        input,
+        &mut InitKeySource::BufRead {
+            input,
+            wait_for_more,
+        },
         output,
         prompt,
         options,
@@ -3029,15 +3240,14 @@ pub(crate) fn init_picker_key_loop_with_viewport<T>(
         parse,
         history,
         inplace,
-        wait_for_more,
         preview,
     )
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn init_picker_key_loop_impl<T>(
-    input: &mut dyn std::io::BufRead,
+    keys: &mut InitKeySource<'_>,
     output: &mut dyn std::io::Write,
     prompt: &str,
     options: &[InitOptionItem],
@@ -3049,7 +3259,6 @@ fn init_picker_key_loop_impl<T>(
     parse: impl Fn(&str) -> Result<T, String>,
     history: &mut Vec<String>,
     inplace: bool,
-    wait_for_more: &mut dyn FnMut(&mut dyn std::io::BufRead) -> bool,
     mut preview: Option<InitPickerPreviewLine<'_>>,
 ) -> Result<T, String> {
     assert!(!options.is_empty(), "option list must not be empty");
@@ -3121,7 +3330,7 @@ fn init_picker_key_loop_impl<T>(
         let cols = window.and_then(|(_, cols)| cols);
         rendered = init_paint_inplace_frame(output, &block, inplace, rendered, cols);
         // One key: a lone byte, or an `ESC`-led burst.
-        let Some(first) = init_key_read_byte(&mut *input) else {
+        let Some(first) = keys.read_byte() else {
             break Err("bitty init: aborted (end of input)".to_string());
         };
         if first == 0x1b {
@@ -3133,10 +3342,10 @@ fn init_picker_key_loop_impl<T>(
                 if key.len() >= 64 {
                     break;
                 }
-                if !wait_for_more(&mut *input) {
+                if !keys.wait_for_more() {
                     break;
                 }
-                match init_key_read_byte(&mut *input) {
+                match keys.read_byte() {
                     Some(next) => key.push(next),
                     None => break,
                 }
@@ -3238,7 +3447,7 @@ fn init_picker_key_loop_impl<T>(
                         2
                     };
                     for _ in 1..width {
-                        match init_key_read_byte(&mut *input) {
+                        match keys.read_byte() {
                             Some(next) => seq.push(next),
                             None => break,
                         }
@@ -3805,13 +4014,39 @@ pub(crate) fn init_multiselect_key_loop(
     wait_for_more: &mut dyn FnMut(&mut dyn std::io::BufRead) -> bool,
 ) -> Result<Vec<String>, String> {
     init_multiselect_key_loop_impl(
-        input,
+        &mut InitKeySource::BufRead {
+            input,
+            wait_for_more,
+        },
         output,
         inventory,
         &mut |inv| init_multiselect_layout(inv, inplace),
         color,
         inplace,
-        wait_for_more,
+    )
+}
+
+/// [`init_multiselect_key_loop`] backed directly by the live Windows console
+/// guard (bitty#3314).
+#[cfg(windows)]
+fn init_multiselect_key_loop_console(
+    console: &mut bitty_winjob::PickerConsoleGuard,
+    pending: &mut bitty_winjob::ConsoleInputQueue,
+    output: &mut dyn std::io::Write,
+    inventory: &InitPluginInventory,
+    color: bool,
+    inplace: bool,
+) -> Result<Vec<String>, String> {
+    init_multiselect_key_loop_impl(
+        &mut InitKeySource::WindowsConsole {
+            guard: console,
+            pending,
+        },
+        output,
+        inventory,
+        &mut |inv| init_multiselect_layout(inv, inplace),
+        color,
+        inplace,
     )
 }
 
@@ -3827,7 +4062,10 @@ pub(crate) fn init_multiselect_key_loop_with_max_visible(
     wait_for_more: &mut dyn FnMut(&mut dyn std::io::BufRead) -> bool,
 ) -> Result<Vec<String>, String> {
     init_multiselect_key_loop_impl(
-        input,
+        &mut InitKeySource::BufRead {
+            input,
+            wait_for_more,
+        },
         output,
         inventory,
         &mut |_| {
@@ -3841,7 +4079,6 @@ pub(crate) fn init_multiselect_key_loop_with_max_visible(
         },
         color,
         inplace,
-        wait_for_more,
     )
 }
 
@@ -3858,7 +4095,10 @@ pub(crate) fn init_multiselect_key_loop_with_viewport(
     wait_for_more: &mut dyn FnMut(&mut dyn std::io::BufRead) -> bool,
 ) -> Result<Vec<String>, String> {
     init_multiselect_key_loop_impl(
-        input,
+        &mut InitKeySource::BufRead {
+            input,
+            wait_for_more,
+        },
         output,
         inventory,
         &mut |inv| match query_winsize() {
@@ -3877,23 +4117,21 @@ pub(crate) fn init_multiselect_key_loop_with_viewport(
         },
         color,
         inplace,
-        wait_for_more,
     )
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 type InitMultiselectLayoutFn<'a> =
     &'a mut dyn FnMut(&InitPluginInventory) -> (usize, InitSecondaryGroups, Option<u16>);
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn init_multiselect_key_loop_impl(
-    input: &mut dyn std::io::BufRead,
+    keys: &mut InitKeySource<'_>,
     output: &mut dyn std::io::Write,
     inventory: &InitPluginInventory,
     layout_for_frame: InitMultiselectLayoutFn<'_>,
     color: bool,
     inplace: bool,
-    wait_for_more: &mut dyn FnMut(&mut dyn std::io::BufRead) -> bool,
 ) -> Result<Vec<String>, String> {
     let ids = &inventory.bundled;
     assert!(!ids.is_empty(), "plugin list must not be empty");
@@ -3915,7 +4153,7 @@ fn init_multiselect_key_loop_impl(
         );
         rendered = init_paint_inplace_frame(output, &block, inplace, rendered, cols);
         // One key: a lone byte, or an `ESC`-led burst.
-        let Some(first) = init_key_read_byte(&mut *input) else {
+        let Some(first) = keys.read_byte() else {
             break Err("bitty init: aborted (end of input)".to_string());
         };
         if first == 0x1b {
@@ -3927,10 +4165,10 @@ fn init_multiselect_key_loop_impl(
                 if key.len() >= 64 {
                     break;
                 }
-                if !wait_for_more(&mut *input) {
+                if !keys.wait_for_more() {
                     break;
                 }
-                match init_key_read_byte(&mut *input) {
+                match keys.read_byte() {
                     Some(next) => key.push(next),
                     None => break,
                 }
@@ -4014,9 +4252,40 @@ fn init_multiselect_key_loop_impl(
 /// `preview` is the optional live preview hook (issue #2435), forwarded to
 /// the key loop and also run by the line loop on every frame so headless
 /// tests can prove cursor-driven preview without a TTY.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn init_ask_option<T>(
     input: &mut dyn std::io::BufRead,
+    output: &mut dyn std::io::Write,
+    prompt: &str,
+    options: &[InitOptionItem],
+    default_index: usize,
+    color: bool,
+    numbered: bool,
+    parse: impl Fn(&str) -> Result<T, String>,
+    history: &mut Vec<String>,
+    tty_interactive: bool,
+    preview: Option<InitPickerPreviewLine<'_>>,
+) -> Result<T, String> {
+    let mut session_input = InitSessionInput::new(input);
+    init_ask_option_with_input(
+        &mut session_input,
+        output,
+        prompt,
+        options,
+        default_index,
+        color,
+        numbered,
+        parse,
+        history,
+        tty_interactive,
+        preview,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn init_ask_option_with_input<T>(
+    input: &mut InitSessionInput<'_>,
     output: &mut dyn std::io::Write,
     prompt: &str,
     options: &[InitOptionItem],
@@ -4032,7 +4301,7 @@ pub(crate) fn init_ask_option<T>(
     // Single-keypress navigation when both ends are live TTYs (Unix raw mode
     // or the Windows console picker mode); every other setup keeps the line
     // loop byte-identical.
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     if tty_interactive {
         if let Some(_raw) = init_raw_guard() {
             return init_picker_key_loop(
@@ -4049,6 +4318,25 @@ pub(crate) fn init_ask_option<T>(
                 // in `run_init_subcommand_with_io`), so repaint in place.
                 true,
                 &mut |stdin_buf| init_stdin_poll_ready(stdin_buf, INIT_KEY_WAIT_MS),
+                preview,
+            );
+        }
+    }
+    #[cfg(windows)]
+    if tty_interactive {
+        if let Some(mut raw) = init_raw_guard() {
+            return init_picker_key_loop_console(
+                &mut raw,
+                &mut input.pending.0,
+                output,
+                prompt,
+                options,
+                default_index,
+                color,
+                numbered,
+                parse,
+                history,
+                true,
                 preview,
             );
         }
@@ -4930,6 +5218,32 @@ pub(crate) fn run_init_interactive_with_preview(
     live: Option<&mut bitty_runtime::Runtime>,
     tty_interactive: bool,
 ) -> Result<InitAnswers, String> {
+    let mut session_input = InitSessionInput::new(input);
+    run_init_interactive_with_preview_session(
+        &mut session_input,
+        output,
+        shell_env,
+        shell_exists,
+        overrides,
+        color,
+        preview,
+        live,
+        tty_interactive,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_init_interactive_with_preview_session(
+    input: &mut InitSessionInput<'_>,
+    output: &mut dyn std::io::Write,
+    shell_env: Option<&str>,
+    shell_exists: &dyn Fn(&str) -> bool,
+    overrides: &InitOverrides,
+    color: bool,
+    preview: Option<&mut InitPreview>,
+    live: Option<&mut bitty_runtime::Runtime>,
+    tty_interactive: bool,
+) -> Result<InitAnswers, String> {
     // Rollback guard: any abort below restores the exact previous config
     // before the error propagates, so Esc/cancel/EOF can never leave a
     // partial overlay behind (the user file was never written either). The
@@ -5001,7 +5315,7 @@ pub(crate) fn run_init_interactive(
 /// [`init_emit_preview_echo`], and [`init_preview_push_live`]).
 #[allow(clippy::too_many_arguments)]
 fn run_init_interactive_impl(
-    input: &mut dyn std::io::BufRead,
+    input: &mut InitSessionInput<'_>,
     output: &mut dyn std::io::Write,
     shell_env: Option<&str>,
     shell_exists: &dyn Fn(&str) -> bool,
@@ -5067,7 +5381,7 @@ fn run_init_interactive_impl(
             style_bg: None,
         })
         .collect();
-    let shell = init_ask_option(
+    let shell = init_ask_option_with_input(
         input,
         output,
         "Shell [Enter for default, number, or custom path]:",
@@ -5143,7 +5457,7 @@ fn run_init_interactive_impl(
                 };
                 let hook: Option<InitPickerPreviewLine<'_>> =
                     if has_driver { Some(&mut hook) } else { None };
-                init_ask_option(
+                init_ask_option_with_input(
                     input,
                     output,
                     "Theme [dark]:",
@@ -5199,7 +5513,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!(
@@ -5262,7 +5576,7 @@ fn run_init_interactive_impl(
                     }
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!(
@@ -5327,7 +5641,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!(
@@ -5393,7 +5707,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!(
@@ -5458,7 +5772,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!(
@@ -5524,7 +5838,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!(
@@ -5588,7 +5902,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 })
                 .collect();
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 &format!("Scrollback lines [{default_scroll}]:"),
@@ -5644,7 +5958,7 @@ fn run_init_interactive_impl(
                     style_bg: None,
                 },
             ];
-            init_ask_option(
+            init_ask_option_with_input(
                 input,
                 output,
                 "Close confirm [1 when_busy]:",
@@ -5687,7 +6001,7 @@ fn run_init_interactive_impl(
             style_bg: None,
         },
     ];
-    let key_preset = init_ask_option(
+    let key_preset = init_ask_option_with_input(
         input,
         output,
         "Keybindings [1 default / 2 vim]:",
@@ -6796,8 +7110,28 @@ pub(crate) fn init_preview_baseline(
 /// read-only store index is the only filesystem access and a read failure
 /// degrades to bundled-only with a bounded warning. Returns the selected ids
 /// in bundled catalog order.
+#[cfg(test)]
 pub(crate) fn init_prompt_plugin_selection(
     input: &mut dyn std::io::BufRead,
+    output: &mut dyn std::io::Write,
+    history: &mut Vec<String>,
+    color: bool,
+    tty_interactive: bool,
+    inventory: &InitPluginInventory,
+) -> Result<Vec<String>, String> {
+    let mut session_input = InitSessionInput::new(input);
+    init_prompt_plugin_selection_with_input(
+        &mut session_input,
+        output,
+        history,
+        color,
+        tty_interactive,
+        inventory,
+    )
+}
+
+pub(crate) fn init_prompt_plugin_selection_with_input(
+    input: &mut InitSessionInput<'_>,
     output: &mut dyn std::io::Write,
     history: &mut Vec<String>,
     color: bool,
@@ -6817,7 +7151,7 @@ pub(crate) fn init_prompt_plugin_selection(
     // Single-keypress checkbox selection when both ends are live TTYs
     // (Unix raw mode or the Windows console picker mode); piped runs and a
     // failed raw setup keep the line loop byte-identical.
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     if tty_interactive {
         if let Some(_raw) = init_raw_guard() {
             // Ensure the frame starts at column 0 without adding an orphan
@@ -6831,6 +7165,21 @@ pub(crate) fn init_prompt_plugin_selection(
                 color,
                 true,
                 &mut |stdin_buf| init_stdin_poll_ready(stdin_buf, INIT_KEY_WAIT_MS),
+            );
+        }
+    }
+    #[cfg(windows)]
+    if tty_interactive {
+        if let Some(mut raw) = init_raw_guard() {
+            let _ = write!(output, "\r");
+            let _ = output.flush();
+            return init_multiselect_key_loop_console(
+                &mut raw,
+                &mut input.pending.0,
+                output,
+                inventory,
+                color,
+                true,
             );
         }
     }
@@ -7049,6 +7398,10 @@ pub(crate) fn run_init_subcommand_with_io(
     // Windows a bare candidate name is resolved on `PATH` (the menu offers
     // `pwsh.exe`/`cmd.exe`/`wsl.exe`), never against the current directory.
     let shell_exists: fn(&str) -> bool = init_shell_exists;
+    // Shared input wrapper so unread bytes from a Windows `ReadConsoleW`
+    // refill survive across consecutive pickers and into follow-up line
+    // prompts (bitty#3314).
+    let mut session_input = InitSessionInput::new(input);
     let mut answers = if let Some(preset) = init_preset {
         let mut answers = init_preset_answers(preset);
         init_apply_overrides(&mut answers, &overrides);
@@ -7133,8 +7486,8 @@ pub(crate) fn run_init_subcommand_with_io(
                     .next();
             }
         }
-        match run_init_interactive_with_preview(
-            input,
+        match run_init_interactive_with_preview_session(
+            &mut session_input,
             output,
             effective_shell.as_deref(),
             &shell_exists,
@@ -7191,8 +7544,8 @@ pub(crate) fn run_init_subcommand_with_io(
         // `--yes`, explicit `--plugins`/`--no-plugins`, and named-profile
         // writes never touch the local store.
         let inventory = init_plugin_inventory_for_env(env);
-        match init_prompt_plugin_selection(
-            input,
+        match init_prompt_plugin_selection_with_input(
+            &mut session_input,
             output,
             &mut followup_history,
             color,
@@ -7213,7 +7566,7 @@ pub(crate) fn run_init_subcommand_with_io(
         true
     } else {
         match init_prompt_yes_no(
-            input,
+            &mut session_input,
             output,
             "Install selected plugins now (grant capabilities)? [y/N]:",
             &mut followup_history,
@@ -7233,7 +7586,7 @@ pub(crate) fn run_init_subcommand_with_io(
         false
     } else {
         match init_prompt_yes_no(
-            input,
+            &mut session_input,
             output,
             "Print install hints for missing native extensions of selected plugins? [y/N]:",
             &mut followup_history,
@@ -7486,7 +7839,7 @@ pub(crate) fn run_init_subcommand_with_io(
                             &state_path,
                             id,
                             args.init_yes,
-                            input,
+                            &mut session_input,
                             output,
                         ) {
                             Ok(summary) => {

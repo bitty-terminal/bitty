@@ -9097,6 +9097,166 @@ fn init_ask_option_falls_back_to_line_without_raw_tty() {
     assert_eq!(result.expect("line fallback accepted"), "beta");
 }
 
+#[cfg(not(windows))]
+#[test]
+fn init_session_input_preserves_unread_bytes_between_pickers() {
+    let options = vec![
+        crate::init::InitOptionItem {
+            label: "alpha".to_string(),
+            value_text: "alpha".to_string(),
+            style_fg: None,
+            style_bg: None,
+        },
+        crate::init::InitOptionItem {
+            label: "beta".to_string(),
+            value_text: "beta".to_string(),
+            style_fg: None,
+            style_bg: None,
+        },
+    ];
+    let mut inner = std::io::BufReader::new(b"".as_slice());
+    let mut session = crate::init::InitSessionInput::with_pending(&mut inner, b"\rj\r");
+    let mut output = Vec::new();
+    let mut history: Vec<String> = Vec::new();
+
+    let first = crate::init::init_picker_key_loop(
+        &mut session,
+        &mut output,
+        "First:",
+        &options,
+        0,
+        false,
+        true,
+        |line: &str| Ok(line.to_string()),
+        &mut history,
+        false,
+        &mut |_| false,
+        None,
+    );
+    assert_eq!(first.expect("first picker accepted"), "alpha");
+
+    let second = crate::init::init_picker_key_loop(
+        &mut session,
+        &mut output,
+        "Second:",
+        &options,
+        0,
+        false,
+        true,
+        |line: &str| Ok(line.to_string()),
+        &mut history,
+        false,
+        &mut |_| false,
+        None,
+    );
+    assert_eq!(
+        second.expect("second picker received buffered j+Enter"),
+        "beta"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn init_session_input_preserves_unread_bytes_into_line_prompt() {
+    let options = vec![
+        crate::init::InitOptionItem {
+            label: "alpha".to_string(),
+            value_text: "alpha".to_string(),
+            style_fg: None,
+            style_bg: None,
+        },
+        crate::init::InitOptionItem {
+            label: "beta".to_string(),
+            value_text: "beta".to_string(),
+            style_fg: None,
+            style_bg: None,
+        },
+    ];
+    let mut inner = std::io::BufReader::new(b"".as_slice());
+    // Simulates VT-mode `ReadConsoleW` returning Enter for the picker plus
+    // `y` + Enter (CR) for the follow-up yes/no consent prompt.
+    let mut session = crate::init::InitSessionInput::with_pending(&mut inner, b"\ry\r");
+    let mut output = Vec::new();
+    let mut history: Vec<String> = Vec::new();
+
+    let chosen = crate::init::init_picker_key_loop(
+        &mut session,
+        &mut output,
+        "Pick:",
+        &options,
+        0,
+        false,
+        true,
+        |line: &str| Ok(line.to_string()),
+        &mut history,
+        false,
+        &mut |_| false,
+        None,
+    );
+    assert_eq!(chosen.expect("picker accepted"), "alpha");
+
+    let (_, line) =
+        crate::init::init_read_line_with_history(&mut session, &[]).expect("buffered yes line");
+    assert_eq!(line, "y");
+
+    // CRLF remains a single line ending (no spurious empty answer in between).
+    let mut crlf_inner = std::io::BufReader::new(b"".as_slice());
+    let mut crlf_session =
+        crate::init::InitSessionInput::with_pending(&mut crlf_inner, b"y\r\nn\r\n");
+    let (_, first_line) =
+        crate::init::init_read_line_with_history(&mut crlf_session, &[]).expect("first crlf line");
+    let (_, second_line) =
+        crate::init::init_read_line_with_history(&mut crlf_session, &[]).expect("second crlf line");
+    assert_eq!(first_line, "y");
+    assert_eq!(second_line, "n");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn init_session_input_preserves_unread_bytes_into_plugin_consent() {
+    let dir = init_test_dir("session-input-plugin-consent");
+    let state_path = dir.join("bitty-plugins.lua");
+    crate::plugin::init_record_bundled_offline(
+        &state_path,
+        &["bitty-terminal.shell-integration".to_string()],
+    )
+    .expect("offline record seeded");
+
+    // Empty underlying reader: the capability-consent answer exists only in
+    // the shared session queue left behind by an earlier picker refill.
+    let mut inner = std::io::BufReader::new(b"".as_slice());
+    let mut session = crate::init::InitSessionInput::with_pending(&mut inner, b"y\r");
+    let mut output = Vec::new();
+
+    let summary = crate::plugin::init_install_bundled_with_consent(
+        &state_path,
+        "bitty-terminal.shell-integration",
+        false,
+        &mut session,
+        &mut output,
+    )
+    .expect("capability consent read from queued bytes");
+    let printed = String::from_utf8(output).expect("UTF-8");
+    assert!(
+        printed.contains("Grant these capabilities? [y/N]:"),
+        "consent prompt must run: {printed}"
+    );
+    assert!(
+        !summary.to_ascii_lowercase().contains("declined"),
+        "queued 'y' must grant capabilities: {summary}"
+    );
+    assert!(
+        state_path.exists(),
+        "state file remains persisted after consent"
+    );
+    let state = std::fs::read_to_string(&state_path).expect("state readable");
+    assert!(
+        state.contains("enabled = true"),
+        "granted plugin should be enabled: {state}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn init_key_loop_inplace_repaints_with_cursor_up() {
     // In-place frames repaint over the previous frame (cursor-up plus

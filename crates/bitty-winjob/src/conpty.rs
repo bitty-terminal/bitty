@@ -334,19 +334,18 @@ fn append_quoted(arg: &OsStr, command_line: &mut Vec<u16>) -> io::Result<()> {
 /// intent.
 #[cfg(windows)]
 fn build_environment_block(env: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-    let mut pairs = Vec::with_capacity(env.len());
-    for (key, value) in env {
-        let key = wide_field(key, "environment key")?;
-        let value = wide_field(value, "environment value")?;
-        pairs.push((key, value));
-    }
+    let pairs: Vec<(Vec<u16>, Vec<u16>)> = env
+        .iter()
+        .map(|(key, value)| (key.encode_wide().collect(), value.encode_wide().collect()))
+        .collect();
     assemble_environment_block(&pairs)
 }
 
 /// Computes the locale-independent case-insensitive sort key for a UTF-16
-/// environment variable name using Unicode uppercase folding (matching
-/// Windows ordinal comparison, where `'_'` `0x5F` sorts after `'Z'` `0x5A`).
-/// Unpaired surrogates are preserved verbatim.
+/// environment variable name using length-preserving 1:1 ordinal uppercase
+/// folding (matching Windows `CompareStringOrdinal(..., TRUE)`, where `'_'`
+/// `0x5F` sorts after `'Z'` `0x5A` and multi-char-expanding code points such
+/// as `'ß'` stay unchanged). Unpaired surrogates are preserved verbatim.
 #[cfg(any(windows, test))]
 fn env_sort_key(key: &[u16]) -> Vec<u16> {
     let mut folded = Vec::with_capacity(key.len());
@@ -354,22 +353,42 @@ fn env_sort_key(key: &[u16]) -> Vec<u16> {
     for decoded in char::decode_utf16(key.iter().copied()) {
         match decoded {
             Ok(ch) => {
-                for upper in ch.to_uppercase() {
-                    folded.extend_from_slice(upper.encode_utf16(&mut buf));
-                }
+                let mut upper = ch.to_uppercase();
+                let mapped = match (upper.next(), upper.next()) {
+                    (Some(single), None) if single.len_utf16() == ch.len_utf16() => single,
+                    _ => ch,
+                };
+                folded.extend_from_slice(mapped.encode_utf16(&mut buf));
             }
             Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
         }
     }
+    debug_assert_eq!(folded.len(), key.len());
     folded
 }
 
-/// Validates, sorts case-insensitively (Unicode uppercase order), deduplicates
-/// (last-wins), and encodes pre-split UTF-16 `(key, value)` pairs into a
-/// double-NUL-terminated `CREATE_UNICODE_ENVIRONMENT` block.
+/// Compares two UTF-16 environment variable names using the same
+/// length-preserving 1:1 ordinal uppercase folding as
+/// `build_environment_block` (without lossy replacement of unpaired
+/// surrogates).
+#[cfg(any(windows, test))]
+pub fn env_keys_equal_ordinal(left: &[u16], right: &[u16]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    env_sort_key(left) == env_sort_key(right)
+}
+
+/// Validates, sorts case-insensitively (length-preserving ordinal uppercase
+/// order), deduplicates (last-wins), and encodes pre-split UTF-16
+/// `(key, value)` pairs into a double-NUL-terminated
+/// `CREATE_UNICODE_ENVIRONMENT` block.
 ///
 /// Every entry is validated before deduplication so a malformed earlier entry
 /// is never silently shadowed by a later valid duplicate with the same key.
+///
+/// Complexity: `O(n log n * L)` time and `O(n * L)` space, where `L` is the
+/// maximum key length.
 #[cfg(any(windows, test))]
 fn assemble_environment_block(entries: &[(Vec<u16>, Vec<u16>)]) -> io::Result<Vec<u16>> {
     let mut keyed = Vec::with_capacity(entries.len());
@@ -432,20 +451,6 @@ fn assemble_environment_block(entries: &[(Vec<u16>, Vec<u16>)]) -> io::Result<Ve
     }
     block.push(0);
     Ok(block)
-}
-
-/// Encodes one environment field, refusing NUL (which would truncate the
-/// block at the kernel).
-#[cfg(windows)]
-fn wide_field(field: &OsStr, what: &'static str) -> io::Result<Vec<u16>> {
-    let wide: Vec<u16> = field.encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{what} must not contain NUL"),
-        ));
-    }
-    Ok(wide)
 }
 
 /// Encodes the working directory (`None` inherits the caller's). A set but
@@ -554,6 +559,55 @@ mod env_block_tests {
             .expect("block");
         assert!(block.ends_with(&[0, 0]));
         assert!(block.starts_with(&utf16("A=1\0")));
+    }
+
+    #[test]
+    fn sharp_s_does_not_collide_with_ss_and_sorts_after_z() {
+        assert!(!env_keys_equal_ordinal(&utf16("ß"), &utf16("SS")));
+        let block = assemble_environment_block(&[pair("ß", "1"), pair("SS", "2"), pair("Z", "3")])
+            .expect("block");
+        let text = String::from_utf16(&block).expect("utf16");
+        // Length-preserving 1:1 ordinal uppercase leaves U+00DF intact (0xDF > 0x5A).
+        assert_eq!(text, "SS=2\0Z=3\0ß=1\0\0");
+    }
+
+    #[test]
+    fn distinct_unpaired_surrogates_do_not_collide() {
+        assert!(env_keys_equal_ordinal(&[0xD800], &[0xD800]));
+        assert!(!env_keys_equal_ordinal(&[0xD800], &[0xD801]));
+        let block = assemble_environment_block(&[
+            (vec![0xD801], utf16("second")),
+            (vec![0xD800], utf16("first")),
+        ])
+        .expect("block");
+        let mut expected = vec![0xD800, '=' as u16];
+        expected.extend(utf16("first"));
+        expected.push(0);
+        expected.extend([0xD801, '=' as u16]);
+        expected.extend(utf16("second"));
+        expected.extend([0, 0]);
+        assert_eq!(block, expected);
+    }
+
+    #[test]
+    fn env_keys_equal_ordinal_agrees_with_sort_key_on_bmp_cycles() {
+        for (left, right) in [("ſ", "s"), ("ı", "i"), ("µ", "Μ"), ("ς", "Σ")] {
+            let left_u16 = utf16(left);
+            let right_u16 = utf16(right);
+            assert!(
+                env_keys_equal_ordinal(&left_u16, &right_u16),
+                "expected ordinal equality for {left:?} and {right:?}"
+            );
+            assert_eq!(
+                env_sort_key(&left_u16),
+                env_sort_key(&right_u16),
+                "expected matching sort keys for {left:?} and {right:?}"
+            );
+            let block = assemble_environment_block(&[pair(left, "old"), pair(right, "new")])
+                .expect("block");
+            let text = String::from_utf16(&block).expect("utf16");
+            assert_eq!(text, format!("{right}=new\0\0"));
+        }
     }
 }
 

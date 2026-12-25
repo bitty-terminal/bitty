@@ -60,7 +60,7 @@ mod console;
 mod job;
 
 #[cfg(windows)]
-pub use conpty::{ChildSpec, ConPtyChild, ConPtyMaster};
+pub use conpty::{ChildSpec, ConPtyChild, ConPtyMaster, env_keys_equal_ordinal};
 #[cfg(windows)]
 pub use console::{
     ConsoleInputQueue, ConsoleStreams, PickerConsoleGuard, VtOutputGuard, adopt_parent_console,

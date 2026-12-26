@@ -38,7 +38,8 @@
 //!   `set_chrome_style` right after `set_background_appearance`);
 //! * app chrome (CTX-0898): `keymaps`, `mod_key`, `leader_key`,
 //!   `leader_timeout_ms`, `hints_enabled`, `layout.resize_step` (CTX-0963),
-//!   and the platform window transparency hint for `window.opacity`. The
+//!   the platform window transparency hint for `window.opacity`, and native
+//!   Windows DWM titlebar colors (`CTX-1942`). The
 //!   reload resolves them fail-closed together with the runtime setters and
 //!   stashes the result; the app takes it on the same tick
 //!   ([`take_app_adoption`]), because the chrome state lives on

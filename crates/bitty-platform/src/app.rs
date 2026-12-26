@@ -211,6 +211,7 @@ impl EventContext<'_> {
             }
         };
         let blur_radius = config.blur_radius();
+        let titlebar_colors = config.titlebar_colors();
         let attributes = config.into_attributes();
         // bitty#1765 (slice 4): the platform enforces its own OS-window ceiling
         // instead of trusting the composition root's registry. Both are the
@@ -229,6 +230,10 @@ impl EventContext<'_> {
         // Apply background blur if requested (CTX-0832)
         if blur_radius > 0 {
             crate::blur::apply_blur(&window, blur_radius);
+        }
+        // Apply native Windows DWM titlebar colors and theme (CTX-1942, bitty#3331)
+        if let Some(colors) = titlebar_colors {
+            apply_window_titlebar_colors(&window, colors);
         }
 
         let id = registry.register(&window.id());
@@ -466,6 +471,20 @@ impl WindowHandle {
         transparent
     }
 
+    /// Live-applies native OS titlebar background and text colors (`CTX-1942`,
+    /// `bitty#3331`).
+    ///
+    /// On Windows, updates the window's dark/light theme derived from
+    /// `colors.background` luminance ([`is_dark_rgb`]) for Windows 10
+    /// `DWMWA_USE_IMMERSIVE_DARK_MODE` compatibility, and sets
+    /// `DWMWA_CAPTION_COLOR` and `DWMWA_TEXT_COLOR` via safe `winit` DWM
+    /// wrappers for Windows 11 (build 22000+; older Windows builds ignore
+    /// unsupported DWM attributes fail-soft). On non-Windows targets this is a
+    /// fail-soft no-op so native Wayland, X11, and macOS chrome is untouched.
+    pub fn set_titlebar_colors(&self, colors: TitlebarColors) {
+        apply_window_titlebar_colors(&self.window, colors);
+    }
+
     /// Current inner size in physical pixels.
     pub fn inner_size(&self) -> PhysicalSize {
         let size = self.window.inner_size();
@@ -498,6 +517,79 @@ impl WindowHandle {
     }
 }
 
+/// Opaque `sRGB` colors for native OS window titlebar chrome (`CTX-1942`,
+/// `bitty#3331`).
+///
+/// Applied on Windows to the DWM caption background (`DWMWA_CAPTION_COLOR`),
+/// caption title and button glyphs (`DWMWA_TEXT_COLOR`), and window dark/light
+/// theme (`DWMWA_USE_IMMERSIVE_DARK_MODE` fallback for Windows 10, derived
+/// from [`is_dark_rgb`]). Non-Windows targets retain the configuration on
+/// [`WindowConfig`] and treat live updates on
+/// [`WindowHandle::set_titlebar_colors`] as a fail-soft no-op so Wayland, X11,
+/// and macOS window decorations keep their native behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TitlebarColors {
+    /// Titlebar caption background (`[r, g, b]` in `sRGB`).
+    pub background: [u8; 3],
+    /// Titlebar caption text and button glyph foreground (`[r, g, b]` in `sRGB`).
+    pub text: [u8; 3],
+}
+
+impl TitlebarColors {
+    /// Creates a titlebar color pair from opaque `sRGB` background and text
+    /// triples.
+    #[must_use]
+    pub const fn new(background: [u8; 3], text: [u8; 3]) -> Self {
+        Self { background, text }
+    }
+}
+
+/// `sRGB` piecewise-linear transfer cutoff (`0.04045`, IEC 61966-2-1 / WCAG 2.1).
+const SRGB_LINEAR_CUTOFF: f64 = 0.040_45;
+/// Linear slope below [`SRGB_LINEAR_CUTOFF`] (`12.92`, IEC 61966-2-1).
+const SRGB_LINEAR_DIVISOR: f64 = 12.92;
+/// Gamma offset above [`SRGB_LINEAR_CUTOFF`] (`0.055`, IEC 61966-2-1).
+const SRGB_GAMMA_OFFSET: f64 = 0.055;
+/// Gamma scale above [`SRGB_LINEAR_CUTOFF`] (`1.055`, IEC 61966-2-1).
+const SRGB_GAMMA_DIVISOR: f64 = 1.055;
+/// Gamma exponent above [`SRGB_LINEAR_CUTOFF`] (`2.4`, IEC 61966-2-1).
+const SRGB_GAMMA_EXPONENT: f64 = 2.4;
+/// Rec. 709 / `sRGB` red relative-luminance weight (`0.2126`, WCAG 2.1).
+const LUMA_WEIGHT_RED: f64 = 0.212_6;
+/// Rec. 709 / `sRGB` green relative-luminance weight (`0.7152`, WCAG 2.1).
+const LUMA_WEIGHT_GREEN: f64 = 0.715_2;
+/// Rec. 709 / `sRGB` blue relative-luminance weight (`0.0722`, WCAG 2.1).
+const LUMA_WEIGHT_BLUE: f64 = 0.072_2;
+/// WCAG 2.1 contrast-ratio flare term (`0.05`).
+const WCAG_CONTRAST_FLARE: f64 = 0.05;
+
+/// Whether an opaque `sRGB` color classifies as a dark background (`CTX-1942`,
+/// `bitty#3331`).
+///
+/// Computes WCAG 2.1 linearized relative luminance `L` (`0.0..=1.0`, matching
+/// the workspace's `relative_luminance` helpers in `bitty-ui` and
+/// `bitty-render`) and returns `true` when white caption glyphs achieve
+/// strictly higher WCAG contrast than black caption glyphs:
+/// `(1.0 + 0.05) / (L + 0.05) > (L + 0.05) / 0.05` (`L < sqrt(0.0525) - 0.05`
+/// ≈ `0.1791`, neutral gray crossover between `#757575` and `#767676`).
+#[must_use]
+pub fn is_dark_rgb(rgb: [u8; 3]) -> bool {
+    let channel = |byte: u8| -> f64 {
+        let c = f64::from(byte) / f64::from(u8::MAX);
+        if c <= SRGB_LINEAR_CUTOFF {
+            c / SRGB_LINEAR_DIVISOR
+        } else {
+            ((c + SRGB_GAMMA_OFFSET) / SRGB_GAMMA_DIVISOR).powf(SRGB_GAMMA_EXPONENT)
+        }
+    };
+    let luminance = LUMA_WEIGHT_RED * channel(rgb[0])
+        + LUMA_WEIGHT_GREEN * channel(rgb[1])
+        + LUMA_WEIGHT_BLUE * channel(rgb[2]);
+    let against_white = (1.0 + WCAG_CONTRAST_FLARE) / (luminance + WCAG_CONTRAST_FLARE);
+    let against_black = (luminance + WCAG_CONTRAST_FLARE) / WCAG_CONTRAST_FLARE;
+    against_white > against_black
+}
+
 /// Description of a window to create, mapped onto upstream attributes inside
 /// the crate boundary.
 #[derive(Clone, Debug, PartialEq)]
@@ -515,6 +607,9 @@ pub struct WindowConfig {
     /// Platform support varies: Wayland (KDE/Hyprland), macOS NSVisualEffectView.
     /// Default `0` = no blur.
     blur_radius: u32,
+    /// Optional native OS titlebar background and text colors (`CTX-1942`,
+    /// `bitty#3331`). Applied on Windows via DWM attributes and window theme.
+    titlebar_colors: Option<TitlebarColors>,
 }
 
 /// Coerces any opacity into the honored range (CTX-0223).
@@ -557,6 +652,7 @@ impl Default for WindowConfig {
             visible: true,
             opacity: 1.0,
             blur_radius: 0,
+            titlebar_colors: None,
         }
     }
 }
@@ -643,6 +739,27 @@ impl WindowConfig {
         self.blur_radius
     }
 
+    /// Sets native OS titlebar background and text colors (`CTX-1942`,
+    /// `bitty#3331`).
+    ///
+    /// On Windows, window creation sets the DWM dark/light theme derived from
+    /// `colors.background` luminance ([`is_dark_rgb`]) before the window is
+    /// shown (preventing an initial white caption flash on Windows 10 and 11),
+    /// and applies `DWMWA_CAPTION_COLOR` and `DWMWA_TEXT_COLOR` on Windows 11+.
+    /// Non-Windows targets store the value on [`WindowConfig`] without
+    /// altering native Wayland, X11, or macOS decorations.
+    #[must_use]
+    pub fn with_titlebar_colors(mut self, colors: TitlebarColors) -> Self {
+        self.titlebar_colors = Some(colors);
+        self
+    }
+
+    /// The configured native titlebar colors, if any (`CTX-1942`).
+    #[must_use]
+    pub fn titlebar_colors(&self) -> Option<TitlebarColors> {
+        self.titlebar_colors
+    }
+
     /// Whether the embedded Bitty application icon decodes into a valid
     /// runtime window icon (`CTX-1750`, `bitty#3038`).
     #[must_use]
@@ -662,6 +779,7 @@ impl WindowConfig {
         attributes = apply_optional_size(attributes, self.max_inner_size, SizeKind::Max);
         attributes = apply_app_id(attributes);
         attributes = apply_window_icon(attributes);
+        attributes = apply_titlebar_attributes(attributes, self.titlebar_colors);
         attributes
     }
 }
@@ -759,6 +877,67 @@ fn apply_taskbar_icon(
 ) -> WindowAttributes {
     attributes
 }
+
+#[cfg(target_os = "windows")]
+fn winit_theme_for_rgb(rgb: [u8; 3]) -> winit::window::Theme {
+    if is_dark_rgb(rgb) {
+        winit::window::Theme::Dark
+    } else {
+        winit::window::Theme::Light
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn winit_color_from_rgb(rgb: [u8; 3]) -> winit::platform::windows::Color {
+    winit::platform::windows::Color::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+/// Attaches Windows DWM caption/text color attributes prior to
+/// `CreateWindowExW` (`CTX-1942`, `bitty#3331`).
+///
+/// Deliberately leaves `preferred_theme` unset (`None`): vendored winit only
+/// dispatches live `WM_SETTINGCHANGE` -> `ThemeChanged` notifications when
+/// `window_state.preferred_theme` is `None`. The Windows 10
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE` fallback is applied post-create in
+/// [`apply_window_titlebar_colors`] via `Window::set_theme(Some(...))`, which
+/// calls `try_theme` directly without latching `preferred_theme`.
+///
+/// Scoped strictly to Windows so Wayland `sctk-adwaita` CSD, X11
+/// `_GTK_THEME_VARIANT`, and macOS `NSWindow.appearance` remain untouched.
+#[cfg(target_os = "windows")]
+fn apply_titlebar_attributes(
+    attributes: WindowAttributes,
+    colors: Option<TitlebarColors>,
+) -> WindowAttributes {
+    use winit::platform::windows::WindowAttributesExtWindows as WindowsExt;
+    let Some(colors) = colors else {
+        return attributes;
+    };
+    let attributes = WindowsExt::with_title_background_color(
+        attributes,
+        Some(winit_color_from_rgb(colors.background)),
+    );
+    WindowsExt::with_title_text_color(attributes, winit_color_from_rgb(colors.text))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_titlebar_attributes(
+    attributes: WindowAttributes,
+    _colors: Option<TitlebarColors>,
+) -> WindowAttributes {
+    attributes
+}
+
+#[cfg(target_os = "windows")]
+fn apply_window_titlebar_colors(window: &WinitWindow, colors: TitlebarColors) {
+    use winit::platform::windows::WindowExtWindows as _;
+    window.set_theme(Some(winit_theme_for_rgb(colors.background)));
+    window.set_title_background_color(Some(winit_color_from_rgb(colors.background)));
+    window.set_title_text_color(winit_color_from_rgb(colors.text));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_window_titlebar_colors(_window: &WinitWindow, _colors: TitlebarColors) {}
 
 /// The fixed Linux application ID (CTX-0452 / 034 item 7): Wayland `app_id`,
 /// X11 `WM_CLASS`, the `.desktop` file name, and the AppStream metainfo `<id>`
@@ -1258,13 +1437,78 @@ mod tests {
                 visible: false,
                 opacity: 0.9,
                 blur_radius: 0,
+                titlebar_colors: None,
             }
         );
         assert_eq!(WindowConfig::default(), WindowConfig::new());
-        // Default is opaque with the fast (non-transparent) path.
+        // Default is opaque with the fast (non-transparent) path and no
+        // titlebar color override.
         assert_eq!(WindowConfig::default().opacity(), 1.0);
         assert!(!WindowConfig::default().is_transparent());
+        assert_eq!(WindowConfig::default().titlebar_colors(), None);
         assert!(config.is_transparent());
+    }
+
+    #[test]
+    fn is_dark_rgb_classifies_presets_and_wcag_crossover() {
+        // CTX-1942 (bitty#3331): Bitty Dark (#1e1e2e) and black classify as
+        // dark; GitHub Light (#ffffff) classifies as light.
+        assert!(is_dark_rgb([0x1E, 0x1E, 0x2E]), "Bitty Dark #1e1e2e");
+        assert!(is_dark_rgb([0x00, 0x00, 0x00]), "pure black");
+        assert!(!is_dark_rgb([0xFF, 0xFF, 0xFF]), "GitHub Light #ffffff");
+
+        // Exact WCAG 2.1 equal-contrast crossover (L = sqrt(0.0525) - 0.05 ≈
+        // 0.1791): #757575 (L ≈ 0.1779) favors white text (dark), while
+        // #767676 (L ≈ 0.1812) and #808080 (L ≈ 0.2159) favor black text (light).
+        assert!(
+            is_dark_rgb([0x75, 0x75, 0x75]),
+            "#757575 sits below L crossover"
+        );
+        assert!(
+            !is_dark_rgb([0x76, 0x76, 0x76]),
+            "#767676 sits above L crossover"
+        );
+        assert!(
+            !is_dark_rgb([0x80, 0x80, 0x80]),
+            "mid-gray #808080 is light"
+        );
+
+        // Rec. 709 channel weighting: pure green (L = 0.7152) is light, pure
+        // blue (L = 0.0722) is dark.
+        assert!(!is_dark_rgb([0x00, 0xFF, 0x00]), "pure green is light");
+        assert!(is_dark_rgb([0x00, 0x00, 0xFF]), "pure blue is dark");
+    }
+
+    #[test]
+    fn window_config_titlebar_colors_builder_and_handle_signature() {
+        let dark = TitlebarColors::new([0x1E, 0x1E, 0x2E], [0xCD, 0xD6, 0xF4]);
+        let light = TitlebarColors::new([0xFF, 0xFF, 0xFF], [0x1F, 0x23, 0x28]);
+
+        let dark_cfg = WindowConfig::new().with_titlebar_colors(dark);
+        assert_eq!(dark_cfg.titlebar_colors(), Some(dark));
+        let light_cfg = WindowConfig::new().with_titlebar_colors(light);
+        assert_eq!(light_cfg.titlebar_colors(), Some(light));
+
+        let dark_attrs = dark_cfg.into_attributes();
+        let light_attrs = light_cfg.into_attributes();
+        // Keep preferred_theme unset on every platform: on Windows, vendored
+        // winit suppresses live WM_SETTINGCHANGE -> ThemeChanged notifications
+        // whenever preferred_theme is Some(...), while the Windows 10
+        // DWMWA_USE_IMMERSIVE_DARK_MODE fallback is applied post-create via
+        // Window::set_theme(Some(...)) without latching preferred_theme.
+        assert_eq!(
+            dark_attrs.preferred_theme, None,
+            "titlebar color attributes must not override preferred_theme"
+        );
+        assert_eq!(
+            light_attrs.preferred_theme, None,
+            "titlebar color attributes must not override preferred_theme"
+        );
+
+        // Compile-time signature check for WindowHandle::set_titlebar_colors
+        // without requiring a live display server.
+        let setter: fn(&WindowHandle, TitlebarColors) = WindowHandle::set_titlebar_colors;
+        let _ = setter;
     }
 
     #[test]

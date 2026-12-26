@@ -57,11 +57,11 @@ wgpu = { version = "26.0", default-features = false, features = ["std", "parking
 crossfont = "0.9"
 # HarfBuzz shaping port (MIT, rust-version 1.85 exact). Exact pin: the
 # fontations floor drifts under swash (see skrifa note below).
-harfrust = "=0.15.0"
+harfrust = "=0.16.2"
 # Outline + bitmap rasterization (Apache-2.0 OR MIT, no declared MSRV:
 # verified on the 1.85 toolchain by the CTX-0957 implementation task).
 # Explicit std+scale+render (== upstream defaults, pinned for audit).
-swash = { version = "=0.2.10", default-features = false, features = ["std", "scale", "render"] }
+swash = { version = "=0.2.11", default-features = false, features = ["std", "scale", "render"] }
 # Font discovery (MIT, rust-version 1.71). memmap stays OFF (owned Vec<u8>
 # under MAX_FACE_BYTES instead): no persistent-mmap unsafe, no lifetime
 # coupling on the hot path. fontconfig XML discovery stays ON (Linux).
@@ -80,7 +80,7 @@ ttf-parser = "=0.25.1"
 # the index sees the same directory list as `fontdb::Database::load_system_fonts`.
 # PATCHES (CTX-1607): the persistent index is additive; setting
 # `BITTY_FONT_INDEX=0` restores the upstream full scan for diagnosis.
-fontconfig-parser = "=0.5.8"
+fontconfig-parser = "=0.5.9"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 wgpu = { version = "26.0", default-features = false, features = ["vulkan", "gles"] }

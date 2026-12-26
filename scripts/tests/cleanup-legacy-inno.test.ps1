@@ -64,6 +64,10 @@ $wantedFunctions = @(
   'Get-BittyLegacyInnoUninstallKey'
   'Remove-BittyLegacyDesktopShortcut'
   'Remove-BittyLegacyInnoSetup'
+  'Assert-BittyNotReparsePoint'
+  'Remove-BittyRetiredPayloads'
+  'Install-BittyPayloadFile'
+  'Restore-BittyPayloadBackup'
 )
 $functionText = foreach ($name in $wantedFunctions) {
   $astFunction = $ast.Find({
@@ -256,6 +260,81 @@ try {
     Write-Host 'PASS: uninstall key kept while a failed directory removal leaves the tree behind'
   } else {
     Write-Host 'SKIP: WScript.Shell shortcut resolution, HKCU uninstall keys, and the sharing-violation leg need Windows'
+  }
+
+  # --- in-place payload install & running-binary rename-aside (#3332) ------
+  $payloadDir = Join-Path $root 'payload\bin'
+  $stageSrcDir = Join-Path $root 'payload\src'
+  New-Item -ItemType Directory -Force -Path $payloadDir, $stageSrcDir | Out-Null
+  $srcV1 = Join-Path $stageSrcDir 'v1.bin'
+  $srcV2 = Join-Path $stageSrcDir 'v2.bin'
+  $srcV3 = Join-Path $stageSrcDir 'v3.bin'
+  Set-Content -LiteralPath $srcV1 -Value 'bitty-v1' -NoNewline
+  Set-Content -LiteralPath $srcV2 -Value 'bitty-v2' -NoNewline
+  Set-Content -LiteralPath $srcV3 -Value 'bitty-v3' -NoNewline
+  $destPayloadExe = Join-Path $payloadDir 'bitty.exe'
+  $prevPayloadExe = "$destPayloadExe.prev"
+
+  # Fresh install creates bitty.exe with no .prev backup.
+  Install-BittyPayloadFile -SourcePath $srcV1 -DestinationPath $destPayloadExe
+  Assert-True ((Get-Content -LiteralPath $destPayloadExe -Raw) -eq 'bitty-v1') 'fresh payload install did not write v1'
+  Assert-True (-not (Test-Path -LiteralPath $prevPayloadExe)) 'fresh payload install created an unexpected .prev backup'
+
+  # Second install moves v1 -> bitty.exe.prev and promotes v2 -> bitty.exe.
+  Install-BittyPayloadFile -SourcePath $srcV2 -DestinationPath $destPayloadExe
+  Assert-True ((Get-Content -LiteralPath $destPayloadExe -Raw) -eq 'bitty-v2') 'upgrade payload install did not write v2'
+  Assert-True ((Get-Content -LiteralPath $prevPayloadExe -Raw) -eq 'bitty-v1') 'upgrade payload install did not preserve v1 in .prev'
+
+  # Restore-BittyPayloadBackup rolls back v2 -> v1 cleanly on companion/smoke failure.
+  Restore-BittyPayloadBackup -DestinationPath $destPayloadExe -HadPrevious $true
+  Assert-True ((Get-Content -LiteralPath $destPayloadExe -Raw) -eq 'bitty-v1') 'Restore-BittyPayloadBackup did not restore v1 from .prev'
+  Assert-True (-not (Test-Path -LiteralPath $prevPayloadExe)) 'Restore-BittyPayloadBackup left .prev behind'
+
+  # Stale .bitty-retired.*.old files are swept while normal payload files remain.
+  $staleRetired = Join-Path $payloadDir '.bitty-retired.99999.deadbeef.old'
+  Set-Content -LiteralPath $staleRetired -Value 'retired' -NoNewline
+  Remove-BittyRetiredPayloads -Directory $payloadDir
+  Assert-True (-not (Test-Path -LiteralPath $staleRetired)) 'Remove-BittyRetiredPayloads did not sweep unlocked retired binary'
+  Assert-True (Test-Path -LiteralPath $destPayloadExe) 'Remove-BittyRetiredPayloads touched active bitty.exe'
+  Write-Host 'PASS: Install-BittyPayloadFile fresh/upgrade/restore/sweep state machine'
+
+  if ($onWindows) {
+    $pingExe = Join-Path $env:SystemRoot 'System32\PING.EXE'
+    if (Test-Path -LiteralPath $pingExe -PathType Leaf) {
+      $liveDir = Join-Path $root 'payload-live\bin'
+      New-Item -ItemType Directory -Force -Path $liveDir | Out-Null
+      $liveExe = Join-Path $liveDir 'bitty.exe'
+      $livePrev = "$liveExe.prev"
+      Copy-Item -LiteralPath $pingExe -Destination $liveExe -Force
+      $proc1 = $null
+      $proc2 = $null
+      try {
+        $proc1 = Start-Process -FilePath $liveExe -ArgumentList @('-n', '60', '127.0.0.1') -WindowStyle Hidden -PassThru
+        # Upgrade #1 while v1 bitty.exe is actively executing: v1 moves to .prev, new PE takes bitty.exe.
+        Install-BittyPayloadFile -SourcePath $pingExe -DestinationPath $liveExe
+        Assert-True (Test-Path -LiteralPath $liveExe -PathType Leaf) 'live upgrade #1 did not place new bitty.exe'
+        Assert-True (Test-Path -LiteralPath $livePrev -PathType Leaf) 'live upgrade #1 did not move running bitty.exe to .prev'
+
+        $proc2 = Start-Process -FilePath $liveExe -ArgumentList @('-n', '60', '127.0.0.1') -WindowStyle Hidden -PassThru
+        # Upgrade #2 while BOTH bitty.exe.prev (proc1) AND bitty.exe (proc2) are executing:
+        # locked .prev retires to .bitty-retired.*.old, proc2 moves to .prev, v3 installs cleanly.
+        Install-BittyPayloadFile -SourcePath $srcV3 -DestinationPath $liveExe
+        Assert-True ((Get-Content -LiteralPath $liveExe -Raw) -eq 'bitty-v3') 'live upgrade #2 did not install v3 while both exe and prev ran'
+        $retiredFiles = @(Get-ChildItem -LiteralPath $liveDir -Filter '.bitty-retired.*.old' -File -Force)
+        Assert-True ($retiredFiles.Count -eq 1) "expected 1 retired running backup, found $($retiredFiles.Count)"
+      } finally {
+        foreach ($p in @($proc1, $proc2)) {
+          if ($null -ne $p) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            try { [void]$p.WaitForExit(10000) } catch { }
+          }
+        }
+      }
+      Remove-BittyRetiredPayloads -Directory $liveDir
+      $remainingRetired = @(Get-ChildItem -LiteralPath $liveDir -Filter '.bitty-retired.*.old' -File -Force -ErrorAction SilentlyContinue)
+      Assert-True ($remainingRetired.Count -eq 0) 'Remove-BittyRetiredPayloads did not clean retired PE after process exit'
+      Write-Host 'PASS: Install-BittyPayloadFile replaces actively executing Windows PE binaries across consecutive upgrades'
+    }
   }
 } finally {
   $env:AppData = $savedAppData

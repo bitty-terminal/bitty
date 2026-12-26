@@ -91,12 +91,14 @@
   PowerShell 5.1 and 7+ compatible. No Rust toolchain needed. Fail-closed on
   checksum mismatch, unsupported arch, or non-Windows hosts.
 
-  Install marker (CTX-1719, bitty#2925): after a successful install the script
-  writes %LOCALAPPDATA%\bitty\install.json with schema, channel, prefix,
-  bin_dir, version, binary_sha256, and installed_at. `bitty upgrade` reads it
-  to detect this install source. On Windows a self-update cannot replace a
-  running bitty.exe, so `bitty upgrade` prints this installer's command and
-  exits 7 instead. The marker is best effort and -DryRun writes none.
+  Install marker (CTX-1719, bitty#2925; CTX-1943, bitty#3332): after a
+  successful install the script writes %LOCALAPPDATA%\bitty\install.json with
+  schema, channel, prefix, bin_dir, version, binary_sha256, and installed_at.
+  `bitty upgrade` reads it to detect this install source and replace bitty.exe
+  and bitty.com in place via same-directory NTFS rename-aside (bitty.exe.prev /
+  bitty.com.prev). Re-running install.ps1 inside an active Bitty session uses
+  the same rename-aside replacement so running binaries never trigger sharing
+  violations. The marker is best effort and -DryRun writes none.
 #>
 [CmdletBinding()]
 param(
@@ -787,6 +789,141 @@ function Get-BittyArtifact {
   throw "no bootstrap artifact for target: $ShortTarget"
 }
 
+function Assert-BittyNotReparsePoint {
+  param([string]$LiteralPath, [string]$Label)
+  $item = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction SilentlyContinue
+  if ($null -eq $item) {
+    return
+  }
+  $isLink = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+  $linkTypeProp = $item.PSObject.Properties['LinkType']
+  if (-not $isLink -and $null -ne $linkTypeProp -and -not [string]::IsNullOrWhiteSpace("$($linkTypeProp.Value)")) {
+    $isLink = $true
+  }
+  if ($isLink) {
+    throw "refusing to write through symlink or reparse-point ${Label}: $LiteralPath"
+  }
+}
+
+function Remove-BittyRetiredPayloads {
+  param([string]$Directory)
+  # Best-effort sweep of unlocked `.bitty-retired.*.old` binaries left behind
+  # by earlier in-place upgrades or rollbacks whose processes have exited.
+  if ([string]::IsNullOrWhiteSpace($Directory) -or -not (Test-Path -LiteralPath $Directory -PathType Container)) {
+    return
+  }
+  Assert-BittyNotReparsePoint -LiteralPath $Directory -Label 'install directory'
+  foreach ($retired in @(Get-ChildItem -LiteralPath $Directory -Filter '.bitty-retired.*.old' -File -Force -ErrorAction SilentlyContinue)) {
+    try {
+      $isLink = (($retired.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+      $linkTypeProp = $retired.PSObject.Properties['LinkType']
+      if (-not $isLink -and $null -ne $linkTypeProp -and -not [string]::IsNullOrWhiteSpace("$($linkTypeProp.Value)")) {
+        $isLink = $true
+      }
+      if (-not $isLink) {
+        Remove-Item -LiteralPath $retired.FullName -Force -ErrorAction Stop
+      }
+    } catch {
+      # Still mapped by an older running Bitty process; leave for a later run.
+    }
+  }
+}
+
+function Install-BittyPayloadFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$SourcePath,
+    [Parameter(Mandatory = $true)][string]$DestinationPath
+  )
+  # CTX-1943 (bitty#3332): an active Bitty session maps bitty.exe / bitty.com
+  # as executing image sections, blocking direct overwrite or deletion while
+  # allowing same-directory rename-aside. Vacate <dest>.prev (delete if
+  # unlocked, else retire to .bitty-retired.<pid>.<guid>.old), move the live
+  # binary to <dest>.prev, stage the replacement in the install directory, and
+  # promote it into place (restoring <dest>.prev on copy/move failure).
+  if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+    throw "payload source file is missing: $SourcePath"
+  }
+  $parentDir = Split-Path -Path $DestinationPath -Parent
+  if ([string]::IsNullOrWhiteSpace($parentDir) -or -not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+    throw "install directory does not exist: $parentDir"
+  }
+  Assert-BittyNotReparsePoint -LiteralPath $parentDir -Label 'install directory'
+  Assert-BittyNotReparsePoint -LiteralPath $DestinationPath -Label 'target binary'
+  if (Test-Path -LiteralPath $DestinationPath -PathType Container) {
+    throw "refusing to overwrite directory target: $DestinationPath"
+  }
+
+  $prevPath = "$DestinationPath.prev"
+  Assert-BittyNotReparsePoint -LiteralPath $prevPath -Label 'backup binary'
+  if (Test-Path -LiteralPath $prevPath -PathType Container) {
+    throw "refusing to overwrite directory backup: $prevPath"
+  }
+
+  $hadExisting = Test-Path -LiteralPath $DestinationPath -PathType Leaf
+  $retiredPrev = ''
+  if ($hadExisting) {
+    if (Test-Path -LiteralPath $prevPath -PathType Leaf) {
+      try {
+        Remove-Item -LiteralPath $prevPath -Force -ErrorAction Stop
+      } catch {
+        $retiredName = ".bitty-retired.$PID.$([Guid]::NewGuid().ToString('N')).old"
+        $retiredPrev = Join-Path $parentDir $retiredName
+        try {
+          Move-Item -LiteralPath $prevPath -Destination $retiredPrev -Force -ErrorAction Stop
+        } catch {
+          throw "could not vacate existing backup ${prevPath} (retire to ${retiredPrev} failed): $($_.Exception.Message)"
+        }
+      }
+    }
+    try {
+      Move-Item -LiteralPath $DestinationPath -Destination $prevPath -Force -ErrorAction Stop
+    } catch {
+      if ($retiredPrev -ne '' -and (Test-Path -LiteralPath $retiredPrev -PathType Leaf) -and -not (Test-Path -LiteralPath $prevPath)) {
+        Move-Item -LiteralPath $retiredPrev -Destination $prevPath -Force -ErrorAction SilentlyContinue
+      }
+      throw
+    }
+  }
+
+  $stagedPath = Join-Path $parentDir (".bitty-install.$PID.$([Guid]::NewGuid().ToString('N')).tmp")
+  try {
+    Copy-Item -LiteralPath $SourcePath -Destination $stagedPath -Force -ErrorAction Stop
+    Move-Item -LiteralPath $stagedPath -Destination $DestinationPath -Force -ErrorAction Stop
+  } catch {
+    if (Test-Path -LiteralPath $stagedPath) {
+      Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($hadExisting -and -not (Test-Path -LiteralPath $DestinationPath) -and (Test-Path -LiteralPath $prevPath -PathType Leaf)) {
+      try {
+        Move-Item -LiteralPath $prevPath -Destination $DestinationPath -Force -ErrorAction Stop
+      } catch {
+        Write-BittyLog "warning: could not restore backup ${prevPath} to ${DestinationPath}: $($_.Exception.Message)"
+      }
+    }
+    throw
+  }
+}
+
+function Restore-BittyPayloadBackup {
+  param(
+    [Parameter(Mandatory = $true)][string]$DestinationPath,
+    [Parameter(Mandatory = $true)][bool]$HadPrevious
+  )
+  $parentDir = Split-Path -Path $DestinationPath -Parent
+  $prevPath = "$DestinationPath.prev"
+  if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+    try {
+      Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction Stop
+    } catch {
+      $retiredPath = Join-Path $parentDir (".bitty-retired.$PID.$([Guid]::NewGuid().ToString('N')).old")
+      Move-Item -LiteralPath $DestinationPath -Destination $retiredPath -Force -ErrorAction SilentlyContinue
+    }
+  }
+  if ($HadPrevious -and (Test-Path -LiteralPath $prevPath -PathType Leaf)) {
+    Move-Item -LiteralPath $prevPath -Destination $DestinationPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Write-BittyInstallMarker {
   param(
     [string]$Channel,
@@ -931,6 +1068,8 @@ try {
   if (-not (Test-Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   }
+  Assert-BittyNotReparsePoint -LiteralPath $InstallDir -Label 'install directory'
+  Remove-BittyRetiredPayloads -Directory $InstallDir
   $destExe = Join-Path $InstallDir 'bitty.exe'
   $destCom = Join-Path $InstallDir 'bitty.com'
   $destIcon = Join-Path $InstallDir 'bitty.ico'
@@ -941,22 +1080,30 @@ try {
   if (-not (Test-Path $rootExe -PathType Leaf)) {
     throw "portable ZIP missing bitty.exe at the archive root"
   }
-  Copy-Item -Path $rootExe -Destination $destExe -Force
   # bitty#3224: the console companion proxy is part of the payload contract, not
   # an optional extra. Without it a shell invocation of `bitty` resolves to the
   # GUI-subsystem bitty.exe, which never blocks, so `bitty init` looks inert.
-  # Fail closed on an archive that does not carry it.
+  # Fail closed on an archive that does not carry it before touching InstallDir.
   $rootCom = Join-Path $extractDir 'bitty.com'
   if (-not (Test-Path -LiteralPath $rootCom -PathType Leaf)) {
     throw 'portable ZIP missing bitty.com at the archive root (the console companion proxy)'
   }
-  Copy-Item -Path $rootCom -Destination $destCom -Force
+  $exeHadPrevious = Test-Path -LiteralPath $destExe -PathType Leaf
+  $comHadPrevious = Test-Path -LiteralPath $destCom -PathType Leaf
+  Install-BittyPayloadFile -SourcePath $rootExe -DestinationPath $destExe
+  try {
+    Install-BittyPayloadFile -SourcePath $rootCom -DestinationPath $destCom
+  } catch {
+    Restore-BittyPayloadBackup -DestinationPath $destExe -HadPrevious $exeHadPrevious
+    throw
+  }
   # The portable ZIP carries the display icon (bitty.ico) at the archive
   # root; keep it next to the exe so the shortcut and the app-list entry can
   # point at it. Older archives without one simply keep the exe icon.
   $rootIcon = Join-Path $extractDir 'bitty.ico'
   if (Test-Path -LiteralPath $rootIcon -PathType Leaf) {
-    Copy-Item -Path $rootIcon -Destination $destIcon -Force
+    Assert-BittyNotReparsePoint -LiteralPath $destIcon -Label 'display icon'
+    Copy-Item -LiteralPath $rootIcon -Destination $destIcon -Force
   }
   Write-BittyLog "installed bitty to $destExe with its console companion $destCom"
   # One icon source for the shortcut and the app-list DisplayIcon: the shipped
@@ -973,13 +1120,19 @@ try {
   # output are the real ones. That is also the contract this install exists to
   # guarantee: before bitty.com, a GUI-subsystem child ran asynchronously and
   # could hand back an empty version line (#2929).
-  $versionOutput = [string](& $destCom --version 2>&1 | Out-String)
-  $versionOutput = $versionOutput.Trim()
-  if ($LASTEXITCODE -ne 0) {
-    throw "install smoke failed: $destCom --version exited ${LASTEXITCODE}: $versionOutput"
-  }
-  if ($versionOutput -notmatch 'bitty \S+') {
-    throw "install smoke failed: $destCom --version printed no version line: '$versionOutput'"
+  try {
+    $versionOutput = [string](& $destCom --version 2>&1 | Out-String)
+    $versionOutput = $versionOutput.Trim()
+    if ($LASTEXITCODE -ne 0) {
+      throw "install smoke failed: $destCom --version exited ${LASTEXITCODE}: $versionOutput"
+    }
+    if ($versionOutput -notmatch 'bitty \S+') {
+      throw "install smoke failed: $destCom --version printed no version line: '$versionOutput'"
+    }
+  } catch {
+    Restore-BittyPayloadBackup -DestinationPath $destCom -HadPrevious $comHadPrevious
+    Restore-BittyPayloadBackup -DestinationPath $destExe -HadPrevious $exeHadPrevious
+    throw
   }
   Write-BittyLog "smoke OK (via bitty.com): $versionOutput"
   $markerPrefix = Split-Path -Path $InstallDir -Parent

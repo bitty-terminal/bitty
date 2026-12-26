@@ -196,7 +196,10 @@ else
     'Uninstall Bitty.lnk' 'Programs\Bitty' \
     'LegacyInnoAppId' 'Uninstall\$($script:LegacyInnoAppId)_is1' \
     'shell32.dll' 'SHCNE_ASSOCCHANGED' 'SHCNF_IDLIST' \
-    'SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)'; do
+    'SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)' \
+    'Assert-BittyNotReparsePoint' 'Remove-BittyRetiredPayloads' \
+    'Install-BittyPayloadFile' 'Restore-BittyPayloadBackup' \
+    '.bitty-retired.'; do
     if ! grep -qF -- "$needle" "$PS1_SCRIPT"; then
       echo "FAIL: install.ps1 missing '$needle'" >&2
       FAIL=1

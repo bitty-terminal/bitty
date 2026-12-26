@@ -11,17 +11,17 @@ the detected install directory.
 bitty upgrade --check      # read-only: current vs published release
 bitty upgrade --dry-run    # print the plan for the detected channel
 bitty upgrade              # script/AppImage: replace atomically
-bitty upgrade --rollback   # script/AppImage: restore bitty.prev
+bitty upgrade --rollback   # script/AppImage: restore bitty.prev (bitty.exe.prev + bitty.com.prev on Windows)
 ```
 
 ## Exit codes
 
-| Code | Meaning                                                                                                                                           |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------                       |
-| `0`  | Done, already current, or a plan/command was printed                                                                                              |
-| `1`  | `--check` found an update, or a fetch/verify/replace failed, or the channel is unknown                                                            |
-| `2`  | Usage error (contradictory flags, stray positional)                                                                                               |
-| `7`  | Permission class: system-owned channel (without `--dry-run`), safe-mode write refusal, or a Windows self-managed install that needs the installer |
+| Code | Meaning                                                                                        |
+| ---- | ---------------------------------------------------------------------------------------------- |
+| `0`  | Done, already current, or a plan/command was printed                                           |
+| `1`  | `--check` found an update, or a fetch/verify/replace failed, or the channel is unknown         |
+| `2`  | Usage error (contradictory flags, stray positional)                                            |
+| `7`  | Permission class: system-owned channel (without `--dry-run`), safe-mode write refusal, or symlinked install target |
 
 `bitty upgrade --check` is read-only and allowed under `--safe`; `--dry-run`
 is also allowed. Any path that would download, replace, or execute is refused
@@ -51,7 +51,7 @@ and never shells into a package manager on your behalf.
 
 ## Per-channel upgrade
 
-### Install script (Linux, macOS)
+### Install script (Linux, macOS, Windows)
 
 ```sh
 bitty upgrade --check      # exit 0 when current, 1 when an update exists
@@ -79,22 +79,30 @@ install and refreshed by every successful `bitty upgrade`:
 }
 ```
 
-The update downloads the bare per-target release asset (the same bytes the
-Linux bundle's `bin/bitty` carries), verifies it against the release
-`SHA256SUMS`, stages it inside the install directory, and `rename(2)`s it over
-the running binary. The previous binary stays as `bitty.prev`.
+On Linux and macOS, the update downloads the bare per-target release asset (the
+same bytes the Linux bundle's `bin/bitty` carries), verifies it against the
+release `SHA256SUMS`, stages it inside the install directory, and `rename(2)`s
+it over the running binary. The previous binary stays as `bitty.prev`.
 
 ### Windows installer
 
-A running `bitty.exe` cannot be replaced in place, so the Windows script
-channel prints the installer command and exits `7` instead of pretending to
-upgrade:
+Windows `install.ps1` installs upgrade in place through the same `script`
+channel — including from inside an active Bitty terminal window. On Windows,
+`bitty upgrade` fetches and SHA-256 verifies both `bitty-<triple>.exe` and its
+console companion proxy `bitty-com-<triple>.exe` against `SHA256SUMS`, stages
+both files inside `bin_dir`, moves running `bitty.exe` and `bitty.com` aside to
+`bitty.exe.prev` and `bitty.com.prev` (retiring any still-running older backup
+to `.bitty-retired.<pid>.<seq>.old` and sweeping unlocked retired files on
+later runs), promotes the staged binaries, smokes `--version` (rolling back
+both files if smoke fails), and refreshes `%LOCALAPPDATA%\bitty\install.json`.
+
+Re-running the bootstrap installer directly inside a running Bitty session uses
+the same rename-aside replacement and leaves `.prev` backups without sharing
+violations:
 
 ```powershell
 irm https://cdn.bitty.run/install/install.ps1 | iex
 ```
-
-Re-run it in a new terminal. In-place Windows replacement is deferred.
 
 ### AppImage
 
@@ -168,11 +176,15 @@ with a documented channel to make later upgrades one command.
 
 ## Rollback
 
-`bitty upgrade --rollback` restores `bitty.prev` for `script` and `AppImage`
-installs. Before swapping, it runs the backup's `--version` and requires a
-well-formed `bitty X.Y.Z` answer, so a truncated or foreign file is never
-promoted. The restored binary replaces the current one (a later upgrade
-recreates the backup) and the marker follows the restored version.
+`bitty upgrade --rollback` restores `bitty.prev` on Linux and macOS (or
+`<name>.prev` for `AppImage` installs) and restores `bitty.exe.prev` (plus
+`bitty.com.prev` when present) on Windows `script` installs. Before swapping,
+it runs the backup's `--version` and requires a well-formed `bitty X.Y.Z`
+answer, so a truncated or foreign file is never promoted. Active executables
+are moved aside within `bin_dir` first (and cleaned up immediately when
+unlocked, or swept on a subsequent upgrade/install if still executing on
+Windows), so rollback works inside a running Bitty session too, and the marker
+follows the restored version.
 
 ```sh
 bitty upgrade --rollback --dry-run   # verify the backup, write nothing

@@ -12,7 +12,7 @@
 //!
 //! | Channel | Evidence | Scope | Action |
 //! | --- | --- | --- | --- |
-//! | `script` | install marker `channel = "script"` whose `bin_dir` holds the running binary | user | download, verify, atomic replace, keep `bitty.prev` |
+//! | `script` | install marker `channel = "script"` whose `bin_dir` holds the running binary | user | download, verify, atomic replace, keep `bitty.prev` (`bitty.exe.prev` + `bitty.com.prev` on Windows) |
 //! | `appimage` | `$APPIMAGE` names the running executable | user | same, replacing the AppImage file |
 //! | `homebrew` | running binary under `$(HOMEBREW_CELLAR)/bitty` and `brew` on `PATH` | user | `brew upgrade bitty` with `--yes` |
 //! | `scoop` | running binary under `$SCOOP/apps/bitty` and `scoop` on `PATH` | user | `scoop update bitty` with `--yes` |
@@ -23,9 +23,11 @@
 //! | `pacman` | `pacman -Qo` owns the binary and `pacman -Si` finds the package | system | print `pacman -Syu bitty`, exit `7` |
 //! | `unknown` | none of the above | — | print manual commands and the docs link, exit `1` |
 //!
-//! Windows self-managed installs cannot replace a running `.exe`, so the
-//! script channel prints the installer command and exits `7` instead of
-//! pretending to upgrade (in-place Windows replacement is deferred).
+//! On Windows, `script` installs upgrade both `bitty.exe` and its console
+//! companion `bitty.com` in place using same-directory NTFS rename-aside
+//! (`bitty.exe.prev` / `bitty.com.prev`), retiring any still-running older
+//! binary to `.bitty-retired.<pid>.<seq>.old` and sweeping unlocked retired
+//! files on later runs.
 //!
 //! # Exit codes (stable taxonomy)
 //!
@@ -34,7 +36,7 @@
 //!   undetectable install source.
 //! - `2` usage error (contradictory flags, stray positional).
 //! - `7` permission class: system-owned install, safe-mode write refusal, or
-//!   a Windows self-managed install that needs the installer to re-run.
+//!   a symlinked install target.
 //!
 //! # Bounds and safety
 //!
@@ -84,8 +86,8 @@ pub const EXIT_UPDATE_AVAILABLE: i32 = 1;
 pub const EXIT_GENERIC: i32 = 1;
 /// CLI usage error (contradictory flags, stray positional).
 pub const EXIT_USAGE: i32 = 2;
-/// Permission class: system-owned install, safe-mode refusal, Windows
-/// self-managed install.
+/// Permission class: system-owned install, safe-mode refusal, or symlinked
+/// install target.
 pub const EXIT_PERM: i32 = 7;
 
 // ---------------------------------------------------------------------------
@@ -1365,20 +1367,26 @@ fn curl_argv(url: &str, dest: &Path, max_bytes: u64) -> Result<Vec<String>, Fail
     ])
 }
 
+/// System `curl` executable name (`curl.exe` inbox binary on Windows).
+fn curl_program() -> &'static str {
+    if cfg!(windows) { "curl.exe" } else { "curl" }
+}
+
 /// Runs one bounded `curl` fetch; returns the HTTP status code.
 fn run_curl(url: &str, dest: &Path, max_bytes: u64) -> Result<u16, Failure> {
     let argv = curl_argv(url, dest, max_bytes)?;
-    let mut command = Command::new("curl");
+    let program = curl_program();
+    let mut command = Command::new(program);
     command.args(&argv);
     scrub_secret_env(&mut command);
     let output = command.stdin(Stdio::null()).output().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Failure::new(
                 EXIT_GENERIC,
-                "`curl` not found on PATH; install curl to use `bitty upgrade`",
+                format!("`{program}` not found on PATH; install curl to use `bitty upgrade`"),
             )
         } else {
-            Failure::new(EXIT_GENERIC, format!("cannot run `curl`: {error}"))
+            Failure::new(EXIT_GENERIC, format!("cannot run `{program}`: {error}"))
         }
     })?;
     let status_code = output.status.code();
@@ -1577,16 +1585,45 @@ fn target_triple() -> Result<&'static str, Failure> {
     Ok(triple)
 }
 
-/// Release asset name for one channel (`SHA256SUMS` uses the same names).
-fn asset_name(channel: Channel) -> Result<String, Failure> {
-    let triple = target_triple()?;
+/// Shipped console companion proxy file name on Windows (`bitty#3224`).
+const WINDOWS_COMPANION_FILE_NAME: &str = "bitty.com";
+/// Prefix of retired running executables awaiting opportunistic sweep.
+const RETIRED_PREFIX: &str = ".bitty-retired.";
+/// Suffix of retired running executables awaiting opportunistic sweep.
+const RETIRED_SUFFIX: &str = ".old";
+
+/// Release asset name for one channel and target triple (`SHA256SUMS` uses
+/// the same names).
+fn asset_name_for_triple(channel: Channel, triple: &str) -> String {
     match channel {
-        Channel::AppImage => Ok(format!("bitty-{triple}.AppImage")),
-        _ => Ok(format!("bitty-{triple}")),
+        Channel::AppImage => format!("bitty-{triple}.AppImage"),
+        _ if triple.contains("windows") => format!("bitty-{triple}.exe"),
+        _ => format!("bitty-{triple}"),
     }
 }
 
-/// `bitty` -> `bitty.prev`, `Bitty.AppImage` -> `Bitty.AppImage.prev`.
+/// Windows console companion release asset name (`bitty-com-<triple>.exe`)
+/// when `channel` and `triple` ship one (`Channel::Script` on Windows).
+fn companion_asset_name_for_triple(channel: Channel, triple: &str) -> Option<String> {
+    if channel == Channel::Script && triple.contains("windows") {
+        Some(format!("bitty-com-{triple}.exe"))
+    } else {
+        None
+    }
+}
+
+/// Installed companion binary path (`<bin_dir>/bitty.com`) for Windows script
+/// installs.
+fn companion_binary_path_for(channel: Channel, bin_dir: &Path, windows: bool) -> Option<PathBuf> {
+    if windows && channel == Channel::Script {
+        Some(bin_dir.join(WINDOWS_COMPANION_FILE_NAME))
+    } else {
+        None
+    }
+}
+
+/// `bitty` -> `bitty.prev`, `Bitty.AppImage` -> `Bitty.AppImage.prev`,
+/// `bitty.exe` -> `bitty.exe.prev`, `bitty.com` -> `bitty.com.prev`.
 fn prev_path(binary: &Path) -> Result<PathBuf, Failure> {
     let name = binary.file_name().ok_or_else(|| {
         Failure::new(
@@ -1609,6 +1646,64 @@ fn staged_path(bin_dir: &Path) -> PathBuf {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// Unique retirement path in `bin_dir` used to move aside an executing binary
+/// or still-locked `.prev` backup so a replacement can take its name on NTFS.
+fn retired_path(bin_dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    bin_dir.join(format!(
+        "{RETIRED_PREFIX}{}.{}{RETIRED_SUFFIX}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Opportunistically removes stale `.bitty-retired.*.old` regular files left
+/// behind by earlier upgrades or rollbacks whose processes have since exited.
+/// Still-running retired binaries fail `remove_file` on Windows and are
+/// silently skipped until a subsequent run.
+fn sweep_retired_files(bin_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(RETIRED_PREFIX) || !name.ends_with(RETIRED_SUFFIX) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Verifies `bin_dir` is an existing non-symlink directory.
+fn ensure_regular_install_dir(bin_dir: &Path) -> Result<(), Failure> {
+    match std::fs::symlink_metadata(bin_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Failure::new(
+            EXIT_PERM,
+            format!(
+                "refusing to write into symlink install directory: {}",
+                bin_dir.display()
+            ),
+        )),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        _ => Err(Failure::new(
+            EXIT_GENERIC,
+            format!(
+                "{} is not a directory; refusing to upgrade in place",
+                bin_dir.display()
+            ),
+        )),
+    }
 }
 
 fn ensure_overwrite_target_is_regular(path: &Path, label: &str) -> Result<(), Failure> {
@@ -1636,6 +1731,47 @@ fn ensure_overwrite_target_is_regular(path: &Path, label: &str) -> Result<(), Fa
     }
 }
 
+/// Vacates `path` if it exists as a regular non-symlink file: deletes it when
+/// unlocked, or renames it to `retired_path(bin_dir)` when deletion fails
+/// (for example on Windows when `prev` is still executing in an older window).
+fn vacate_regular_path_with(
+    path: &Path,
+    label: &str,
+    remove_fn: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>, Failure> {
+    ensure_overwrite_target_is_regular(path, label)?;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_failure(
+            &format!("cannot stat {}", path.display()),
+            &error,
+        )),
+        Ok(_) => {
+            if remove_fn(path).is_ok() {
+                return Ok(None);
+            }
+            let bin_dir = path.parent().ok_or_else(|| {
+                Failure::new(
+                    EXIT_GENERIC,
+                    format!("{} has no parent directory", path.display()),
+                )
+            })?;
+            let retired = retired_path(bin_dir);
+            std::fs::rename(path, &retired).map_err(|error| {
+                io_failure(
+                    &format!(
+                        "cannot vacate {} (retiring to {} failed)",
+                        path.display(),
+                        retired.display()
+                    ),
+                    &error,
+                )
+            })?;
+            Ok(Some(retired))
+        }
+    }
+}
+
 #[cfg(unix)]
 fn make_executable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1647,11 +1783,19 @@ fn make_executable(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Replaces `binary` with `staged`, keeping the previous bytes as `prev`.
-///
-/// The previous binary is copied first (so a crash leaves a working
-/// `binary`), then the staged file is renamed over it in the same directory.
+/// Replaces `binary` with `staged`, keeping the previous bytes as `prev`
+/// (Unix copy-then-atomic-rename strategy).
+#[cfg(all(test, unix))]
 fn install_binary(staged: &Path, binary: &Path, prev: &Path) -> Result<(), Failure> {
+    install_binary_with(staged, binary, prev, &mut |path| std::fs::remove_file(path))
+}
+
+fn install_binary_with(
+    staged: &Path,
+    binary: &Path,
+    prev: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), Failure> {
     match std::fs::symlink_metadata(binary) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(Failure::new(
@@ -1701,13 +1845,16 @@ fn install_binary(staged: &Path, binary: &Path, prev: &Path) -> Result<(), Failu
             ),
         ));
     }
-    ensure_overwrite_target_is_regular(prev, "backup")?;
-    std::fs::copy(binary, prev).map_err(|error| {
-        io_failure(
+    let retired_prev = vacate_regular_path_with(prev, "backup", remove_fn)?;
+    if let Err(error) = std::fs::copy(binary, prev) {
+        if let Some(old_prev) = retired_prev {
+            let _ = std::fs::rename(&old_prev, prev);
+        }
+        return Err(io_failure(
             &format!("cannot back up {} to {}", binary.display(), prev.display()),
             &error,
-        )
-    })?;
+        ));
+    }
     if let Ok(handle) = std::fs::File::open(prev) {
         let _ = handle.sync_all();
     }
@@ -1723,16 +1870,215 @@ fn install_binary(staged: &Path, binary: &Path, prev: &Path) -> Result<(), Failu
     })
 }
 
+/// Replaces `target` with `staged` using NTFS-safe same-directory rename-aside:
+/// vacates `prev` (deleting or retiring it), moves live `target -> prev`, and
+/// moves `staged -> target` (restoring `prev -> target` immediately if the
+/// second rename fails). Returns `Ok(true)` when `target` previously existed
+/// and was moved to `prev`, or `Ok(false)` when `!require_existing_target` and
+/// `target` was freshly created.
+fn swap_rename_aside_with(
+    staged: &Path,
+    target: &Path,
+    prev: &Path,
+    require_existing_target: bool,
+    remove_fn: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<bool, Failure> {
+    match std::fs::symlink_metadata(staged) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Failure::new(
+                EXIT_PERM,
+                format!(
+                    "refusing to install symlink staged binary: {}",
+                    staged.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.is_file() => {}
+        _ => {
+            return Err(Failure::new(
+                EXIT_GENERIC,
+                format!(
+                    "{} is not a regular file; refusing to install it",
+                    staged.display()
+                ),
+            ));
+        }
+    }
+    if staged.parent() != target.parent() || prev.parent() != target.parent() {
+        return Err(Failure::new(
+            EXIT_GENERIC,
+            format!(
+                "refusing to install outside {}: {}",
+                target.parent().unwrap_or(Path::new(".")).display(),
+                staged.display()
+            ),
+        ));
+    }
+    let target_exists = match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Failure::new(
+                EXIT_PERM,
+                format!("refusing to replace symlink binary: {}", target.display()),
+            ));
+        }
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => {
+            return Err(Failure::new(
+                EXIT_GENERIC,
+                format!(
+                    "{} is not a regular file; refusing to replace it",
+                    target.display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !require_existing_target => {
+            false
+        }
+        Err(_) if require_existing_target => {
+            return Err(Failure::new(
+                EXIT_GENERIC,
+                format!(
+                    "{} is not a regular file; refusing to replace it",
+                    target.display()
+                ),
+            ));
+        }
+        Err(error) => {
+            return Err(io_failure(
+                &format!("cannot stat {}", target.display()),
+                &error,
+            ));
+        }
+    };
+    let retired_prev = vacate_regular_path_with(prev, "backup", remove_fn)?;
+    if target_exists {
+        if let Err(error) = std::fs::rename(target, prev) {
+            if let Some(old_prev) = retired_prev {
+                let _ = std::fs::rename(&old_prev, prev);
+            }
+            return Err(io_failure(
+                &format!("cannot back up {} to {}", target.display(), prev.display()),
+                &error,
+            ));
+        }
+        if let Err(error) = std::fs::rename(staged, target) {
+            let _ = std::fs::rename(prev, target);
+            return Err(io_failure(
+                &format!(
+                    "cannot replace {} with {}",
+                    target.display(),
+                    staged.display()
+                ),
+                &error,
+            ));
+        }
+        Ok(true)
+    } else {
+        std::fs::rename(staged, target).map_err(|error| {
+            io_failure(
+                &format!(
+                    "cannot install {} to {}",
+                    staged.display(),
+                    target.display()
+                ),
+                &error,
+            )
+        })?;
+        Ok(false)
+    }
+}
+
+/// Undoes a completed binary swap on partial-upgrade or `--version` smoke
+/// failure: vacates the newly installed `target` (removing or retiring it) and
+/// restores `prev -> target` when `had_previous` is `true`.
+fn undo_swap_with(
+    target: &Path,
+    prev: &Path,
+    had_previous: bool,
+    remove_fn: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    vacate_regular_path_with(target, "binary", remove_fn).map_err(|failure| failure.message)?;
+    if had_previous {
+        std::fs::rename(prev, target).map_err(|error| format!("{}: {error}", prev.display()))?;
+    }
+    Ok(())
+}
+
+/// Moves a live `target` aside to `retired_path(bin_dir)` (when `target`
+/// exists) and promotes `prev -> target`, restoring `retired -> target` if
+/// promoting `prev` fails. Returns the retired path (when one was created) so
+/// callers can commit multi-file rollbacks before best-effort deletion.
+fn restore_from_prev_step(target: &Path, prev: &Path) -> Result<Option<PathBuf>, Failure> {
+    ensure_overwrite_target_is_regular(target, "binary")?;
+    let bin_dir = target.parent().ok_or_else(|| {
+        Failure::new(
+            EXIT_GENERIC,
+            format!("{} has no parent directory", target.display()),
+        )
+    })?;
+    let retired = match std::fs::symlink_metadata(target) {
+        Ok(_) => {
+            let retired = retired_path(bin_dir);
+            std::fs::rename(target, &retired).map_err(|error| {
+                io_failure(
+                    &format!(
+                        "cannot retire {} to {}",
+                        target.display(),
+                        retired.display()
+                    ),
+                    &error,
+                )
+            })?;
+            Some(retired)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(io_failure(
+                &format!("cannot stat {}", target.display()),
+                &error,
+            ));
+        }
+    };
+    if let Err(error) = std::fs::rename(prev, target) {
+        if let Some(ref retired_file) = retired {
+            let _ = std::fs::rename(retired_file, target);
+        }
+        return Err(io_failure(
+            &format!(
+                "cannot restore {} over {}",
+                prev.display(),
+                target.display()
+            ),
+            &error,
+        ));
+    }
+    Ok(retired)
+}
+
+/// `DETACHED_PROCESS` (`processthreadsapi.h`): prevents a console-subsystem
+/// child (such as `bitty.com`) from inheriting the caller's console or
+/// allocating a new console window during a background `--version` probe,
+/// while `Stdio::piped()` wires `STARTF_USESTDHANDLES` so both `bitty.com` and
+/// `bitty.exe` write `--version` directly into the captured stdout pipe.
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
 /// Runs `<binary> --version` under [`VERSION_PROBE_TIMEOUT`] and returns the
 /// bare semver it reports.
 fn probe_version(binary: &Path) -> Result<Semver, Failure> {
-    let output = run_bounded(Command::new(binary).arg("--version"), VERSION_PROBE_TIMEOUT)
-        .ok_or_else(|| {
-            Failure::new(
-                EXIT_GENERIC,
-                format!("{} did not answer `--version`", binary.display()),
-            )
-        })?;
+    let mut command = Command::new(binary);
+    command.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    let output = run_bounded(&mut command, VERSION_PROBE_TIMEOUT).ok_or_else(|| {
+        Failure::new(
+            EXIT_GENERIC,
+            format!("{} did not answer `--version`", binary.display()),
+        )
+    })?;
     if !output.status.success() {
         return Err(Failure::new(
             EXIT_GENERIC,
@@ -1920,85 +2266,20 @@ fn check_only(probe: &Probe<'_>, base: &str) -> Outcome {
     }
 }
 
-/// Self-managed update: fetch, verify, replace atomically, report.
-fn self_update(
-    probe: &Probe<'_>,
-    detection: &Detection,
-    base: &str,
-    tag: &str,
-    running: Semver,
-    latest: Semver,
-    dry_run: bool,
-) -> Outcome {
-    let location = detection.location.as_ref().ok_or_else(|| {
-        Failure::new(
-            EXIT_GENERIC,
-            format!(
-                "{} install has no self-managed location",
-                detection.channel.token()
-            ),
-        )
-    })?;
-    if cfg!(windows) {
-        return Err(Failure::new(
-            EXIT_PERM,
-            "a running bitty.exe cannot be replaced in place; re-run the installer in a new terminal: irm https://cdn.bitty.run/install/install.ps1 | iex",
-        ));
-    }
-    let asset = asset_name(detection.channel)?;
-    let asset_url = format!("{base}/releases/{tag}/{asset}");
-    let sums_url = format!("{base}/releases/{tag}/SHA256SUMS");
-    let prev = prev_path(&location.binary)?;
-    println!("  plan: download {asset_url}");
-    println!(
-        "        verify sha256 from SHA256SUMS, replace {} (backup {})",
-        location.binary.display(),
-        prev.display()
-    );
-    if dry_run {
-        println!("dry-run: nothing was downloaded or written");
-        return Ok(EXIT_OK);
-    }
-
-    match std::fs::symlink_metadata(&location.bin_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(Failure::new(
-                EXIT_PERM,
-                format!(
-                    "refusing to write into symlink install directory: {}",
-                    location.bin_dir.display()
-                ),
-            ));
-        }
-        Ok(meta) if meta.is_dir() => {}
-        _ => {
-            return Err(Failure::new(
-                EXIT_GENERIC,
-                format!(
-                    "{} is not a directory; refusing to upgrade in place",
-                    location.bin_dir.display()
-                ),
-            ));
-        }
-    }
-    ensure_overwrite_target_is_regular(&location.binary, "binary")?;
-    ensure_overwrite_target_is_regular(&prev, "backup")?;
-
-    let sums = fetch_text(
-        probe,
-        base,
-        &format!("releases/{tag}/SHA256SUMS"),
-        SHA256SUMS_MAX_BYTES,
-    )?;
-    let expected = digest_for(&sums, &asset).ok_or_else(|| {
-        Failure::new(
-            EXIT_GENERIC,
-            format!("{sums_url} has no unambiguous entry for {asset}; refusing to install an unverified asset"),
-        )
-    })?;
-
-    let staged = staged_path(&location.bin_dir);
-    let staged_result = (|| -> Result<(), Failure> {
+/// Downloads, SHA-256 verifies, syncs, and marks executable one staged release
+/// asset inside `bin_dir`. Removes the staged file on any error.
+fn stage_verified_asset<FDownload>(
+    bin_dir: &Path,
+    asset: &str,
+    asset_url: &str,
+    expected_digest: &str,
+    download_asset: &mut FDownload,
+) -> Result<PathBuf, Failure>
+where
+    FDownload: FnMut(&str, &Path) -> Result<(), Failure>,
+{
+    let staged = staged_path(bin_dir);
+    let result = (|| -> Result<(), Failure> {
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2009,15 +2290,14 @@ fn self_update(
                     &error,
                 )
             })?;
-        let status = run_curl(&asset_url, &staged, ASSET_MAX_BYTES)?;
-        require_http_ok(&asset_url, status)?;
+        download_asset(asset_url, &staged)?;
         let actual = sha256_file(&staged)
             .map_err(|error| io_failure(&format!("cannot hash {}", staged.display()), &error))?;
-        if !actual.eq_ignore_ascii_case(&expected) {
+        if !actual.eq_ignore_ascii_case(expected_digest) {
             return Err(Failure::new(
                 EXIT_GENERIC,
                 format!(
-                    "checksum mismatch for {asset}: expected {expected}, got {actual}; the installed binary was not changed"
+                    "checksum mismatch for {asset}: expected {expected_digest}, got {actual}; the installed binary was not changed"
                 ),
             ));
         }
@@ -2030,23 +2310,250 @@ fn self_update(
                 &error,
             )
         })?;
-        install_binary(&staged, &location.binary, &prev)
+        Ok(())
     })();
-    if let Err(failure) = staged_result {
+    if let Err(failure) = result {
         let _ = std::fs::remove_file(&staged);
         return Err(failure);
     }
+    Ok(staged)
+}
 
-    if let Err(failure) = probe_version(&location.binary) {
-        let restored = std::fs::rename(&prev, &location.binary);
+/// Self-managed update: fetch, verify, replace atomically, report.
+fn self_update(
+    probe: &Probe<'_>,
+    detection: &Detection,
+    base: &str,
+    tag: &str,
+    running: Semver,
+    latest: Semver,
+    dry_run: bool,
+) -> Outcome {
+    let triple = target_triple()?;
+    self_update_with(
+        probe.env,
+        detection,
+        base,
+        tag,
+        running,
+        latest,
+        dry_run,
+        triple,
+        cfg!(windows),
+        || {
+            fetch_text(
+                probe,
+                base,
+                &format!("releases/{tag}/SHA256SUMS"),
+                SHA256SUMS_MAX_BYTES,
+            )
+        },
+        |url, dest| {
+            let status = run_curl(url, dest, ASSET_MAX_BYTES)?;
+            require_http_ok(url, status)
+        },
+        probe_version,
+        |path| std::fs::remove_file(path),
+    )
+}
+
+/// Platform- and transport-parameterized self-update workflow so Windows
+/// dual-binary (`bitty.exe` + `bitty.com`) rename-aside, dry-run, verification,
+/// and rollback-on-failure paths are unit-tested on every OS.
+#[allow(clippy::too_many_arguments)]
+fn self_update_with<FSums, FDownload, FProbe, FRemove>(
+    env: &dyn Fn(&str) -> Option<String>,
+    detection: &Detection,
+    base: &str,
+    tag: &str,
+    running: Semver,
+    latest: Semver,
+    dry_run: bool,
+    triple: &str,
+    windows: bool,
+    fetch_sums: FSums,
+    mut download_asset: FDownload,
+    mut version_probe: FProbe,
+    mut remove_fn: FRemove,
+) -> Outcome
+where
+    FSums: FnOnce() -> Result<String, Failure>,
+    FDownload: FnMut(&str, &Path) -> Result<(), Failure>,
+    FProbe: FnMut(&Path) -> Result<Semver, Failure>,
+    FRemove: FnMut(&Path) -> std::io::Result<()>,
+{
+    let location = detection.location.as_ref().ok_or_else(|| {
+        Failure::new(
+            EXIT_GENERIC,
+            format!(
+                "{} install has no self-managed location",
+                detection.channel.token()
+            ),
+        )
+    })?;
+    let asset = asset_name_for_triple(detection.channel, triple);
+    let asset_url = format!("{base}/releases/{tag}/{asset}");
+    let sums_url = format!("{base}/releases/{tag}/SHA256SUMS");
+    let prev = prev_path(&location.binary)?;
+    let companion_plan = match (
+        companion_asset_name_for_triple(detection.channel, triple),
+        companion_binary_path_for(detection.channel, &location.bin_dir, windows),
+    ) {
+        (Some(comp_asset), Some(comp_bin)) => {
+            let comp_prev = prev_path(&comp_bin)?;
+            Some((comp_asset, comp_bin, comp_prev))
+        }
+        _ => None,
+    };
+
+    println!("  plan: download {asset_url}");
+    if let Some((comp_asset, comp_bin, comp_prev)) = &companion_plan {
+        let comp_url = format!("{base}/releases/{tag}/{comp_asset}");
+        println!("        download {comp_url}");
+        println!(
+            "        verify sha256 from SHA256SUMS, replace {} (backup {}) and {} (backup {})",
+            location.binary.display(),
+            prev.display(),
+            comp_bin.display(),
+            comp_prev.display()
+        );
+    } else {
+        println!(
+            "        verify sha256 from SHA256SUMS, replace {} (backup {})",
+            location.binary.display(),
+            prev.display()
+        );
+    }
+    if dry_run {
+        println!("dry-run: nothing was downloaded or written");
+        return Ok(EXIT_OK);
+    }
+
+    ensure_regular_install_dir(&location.bin_dir)?;
+    ensure_overwrite_target_is_regular(&location.binary, "binary")?;
+    if !is_regular_file(&location.binary) {
         return Err(Failure::new(
             EXIT_GENERIC,
-            match restored {
-                Ok(()) => format!(
+            format!(
+                "{} is not a regular file; refusing to replace it",
+                location.binary.display()
+            ),
+        ));
+    }
+    ensure_overwrite_target_is_regular(&prev, "backup")?;
+    if let Some((_, comp_bin, comp_prev)) = &companion_plan {
+        ensure_overwrite_target_is_regular(comp_bin, "companion binary")?;
+        ensure_overwrite_target_is_regular(comp_prev, "companion backup")?;
+    }
+
+    sweep_retired_files(&location.bin_dir);
+
+    let sums = fetch_sums()?;
+    let expected = digest_for(&sums, &asset).ok_or_else(|| {
+        Failure::new(
+            EXIT_GENERIC,
+            format!(
+                "{sums_url} has no unambiguous entry for {asset}; refusing to install an unverified asset"
+            ),
+        )
+    })?;
+    let companion_expected = if let Some((comp_asset, _, _)) = &companion_plan {
+        let digest = digest_for(&sums, comp_asset).ok_or_else(|| {
+            Failure::new(
+                EXIT_GENERIC,
+                format!(
+                    "{sums_url} has no unambiguous entry for {comp_asset}; refusing to install an unverified asset"
+                ),
+            )
+        })?;
+        Some(digest)
+    } else {
+        None
+    };
+
+    let staged_exe = stage_verified_asset(
+        &location.bin_dir,
+        &asset,
+        &asset_url,
+        &expected,
+        &mut download_asset,
+    )?;
+    let staged_com = if let (Some((comp_asset, _, _)), Some(comp_expected)) =
+        (&companion_plan, companion_expected.as_deref())
+    {
+        let comp_url = format!("{base}/releases/{tag}/{comp_asset}");
+        match stage_verified_asset(
+            &location.bin_dir,
+            comp_asset,
+            &comp_url,
+            comp_expected,
+            &mut download_asset,
+        ) {
+            Ok(path) => Some(path),
+            Err(failure) => {
+                let _ = std::fs::remove_file(&staged_exe);
+                return Err(failure);
+            }
+        }
+    } else {
+        None
+    };
+
+    let had_prev_com = if windows {
+        if let Err(failure) =
+            swap_rename_aside_with(&staged_exe, &location.binary, &prev, true, &mut remove_fn)
+        {
+            let _ = std::fs::remove_file(&staged_exe);
+            if let Some(ref com_tmp) = staged_com {
+                let _ = std::fs::remove_file(com_tmp);
+            }
+            return Err(failure);
+        }
+        if let (Some((_, comp_bin, comp_prev)), Some(com_tmp)) = (&companion_plan, &staged_com) {
+            match swap_rename_aside_with(com_tmp, comp_bin, comp_prev, false, &mut remove_fn) {
+                Ok(had_prev) => Some(had_prev),
+                Err(failure) => {
+                    let _ = std::fs::remove_file(com_tmp);
+                    let _ = undo_swap_with(&location.binary, &prev, true, &mut remove_fn);
+                    return Err(failure);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        if let Err(failure) =
+            install_binary_with(&staged_exe, &location.binary, &prev, &mut remove_fn)
+        {
+            let _ = std::fs::remove_file(&staged_exe);
+            return Err(failure);
+        }
+        None
+    };
+
+    let smoke_result = version_probe(&location.binary).and_then(|exe_version| {
+        if let Some((_, comp_bin, _)) = &companion_plan {
+            version_probe(comp_bin)?;
+        }
+        Ok(exe_version)
+    });
+    if let Err(failure) = smoke_result {
+        let comp_restore = if let (Some((_, comp_bin, comp_prev)), Some(had_prev)) =
+            (&companion_plan, had_prev_com)
+        {
+            undo_swap_with(comp_bin, comp_prev, had_prev, &mut remove_fn)
+        } else {
+            Ok(())
+        };
+        let exe_restore = undo_swap_with(&location.binary, &prev, true, &mut remove_fn);
+        return Err(Failure::new(
+            EXIT_GENERIC,
+            match (exe_restore, comp_restore) {
+                (Ok(()), Ok(())) => format!(
                     "the new binary failed its `--version` smoke ({}) and was rolled back",
                     failure.message
                 ),
-                Err(error) => format!(
+                (Err(error), _) | (_, Err(error)) => format!(
                     "the new binary failed its `--version` smoke ({}) and the backup could not be restored: {error}",
                     failure.message
                 ),
@@ -2054,13 +2561,21 @@ fn self_update(
         ));
     }
 
-    refresh_marker(probe.env, location, &latest);
+    refresh_marker(env, location, &latest);
     println!("upgraded bitty {running} -> {latest}");
     println!("  binary: {}", location.binary.display());
+    if let Some((_, comp_bin, _)) = &companion_plan {
+        println!("  companion: {}", comp_bin.display());
+    }
     println!(
         "  backup: {} (restore with `bitty upgrade --rollback`)",
         prev.display()
     );
+    if let Some((_, _, comp_prev)) = &companion_plan {
+        if comp_prev.exists() {
+            println!("  companion backup: {}", comp_prev.display());
+        }
+    }
     Ok(EXIT_OK)
 }
 
@@ -2127,6 +2642,31 @@ fn delegate(probe: &Probe<'_>, detection: &Detection, dry_run: bool, yes: bool) 
 
 /// `--rollback`: restore the verified backup over the current binary.
 fn rollback_install(probe: &Probe<'_>, detection: &Detection, dry_run: bool) -> Outcome {
+    rollback_install_with(
+        probe.env,
+        detection,
+        dry_run,
+        cfg!(windows),
+        probe_version,
+        |path| std::fs::remove_file(path),
+    )
+}
+
+/// Platform- and probe-parameterized `--rollback` workflow so Windows
+/// rename-aside restoration of `bitty.exe.prev` (+ `bitty.com.prev`) while
+/// currently executing is unit-tested on every OS.
+fn rollback_install_with<FProbe, FRemove>(
+    env: &dyn Fn(&str) -> Option<String>,
+    detection: &Detection,
+    dry_run: bool,
+    windows: bool,
+    mut version_probe: FProbe,
+    mut remove_fn: FRemove,
+) -> Outcome
+where
+    FProbe: FnMut(&Path) -> Result<Semver, Failure>,
+    FRemove: FnMut(&Path) -> std::io::Result<()>,
+{
     if !detection.channel.is_self_managed() {
         return Err(Failure::new(
             EXIT_GENERIC,
@@ -2140,12 +2680,7 @@ fn rollback_install(probe: &Probe<'_>, detection: &Detection, dry_run: bool) -> 
         .location
         .as_ref()
         .ok_or_else(|| Failure::new(EXIT_GENERIC, "install location is unknown"))?;
-    if cfg!(windows) {
-        return Err(Failure::new(
-            EXIT_PERM,
-            "a running bitty.exe cannot be replaced in place; re-run the installer with the older version instead",
-        ));
-    }
+    ensure_regular_install_dir(&location.bin_dir)?;
     let prev = prev_path(&location.binary)?;
     match std::fs::symlink_metadata(&prev) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -2163,7 +2698,47 @@ fn rollback_install(probe: &Probe<'_>, detection: &Detection, dry_run: bool) -> 
         }
     }
     ensure_overwrite_target_is_regular(&location.binary, "binary")?;
-    let backup = probe_version(&prev).map_err(|failure| {
+
+    let companion_restore = if let Some(comp_bin) =
+        companion_binary_path_for(detection.channel, &location.bin_dir, windows)
+    {
+        let comp_prev = prev_path(&comp_bin)?;
+        match std::fs::symlink_metadata(&comp_prev) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Failure::new(
+                    EXIT_PERM,
+                    format!(
+                        "refusing to restore symlink companion backup: {}",
+                        comp_prev.display()
+                    ),
+                ));
+            }
+            Ok(meta) if meta.is_file() => {
+                ensure_overwrite_target_is_regular(&comp_bin, "companion binary")?;
+                Some((comp_bin, comp_prev))
+            }
+            Ok(_) => {
+                return Err(Failure::new(
+                    EXIT_GENERIC,
+                    format!(
+                        "{} is not a regular file; refusing to restore it",
+                        comp_prev.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(io_failure(
+                    &format!("cannot stat {}", comp_prev.display()),
+                    &error,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let backup = version_probe(&prev).map_err(|failure| {
         Failure::new(
             EXIT_GENERIC,
             format!(
@@ -2174,23 +2749,44 @@ fn rollback_install(probe: &Probe<'_>, detection: &Detection, dry_run: bool) -> 
         )
     })?;
     println!("  backup: {} (reports bitty {backup})", prev.display());
+    if let Some((_, comp_prev)) = &companion_restore {
+        println!("  companion backup: {}", comp_prev.display());
+    }
     if dry_run {
         println!("dry-run: nothing was written");
         return Ok(EXIT_OK);
     }
-    std::fs::rename(&prev, &location.binary).map_err(|error| {
-        io_failure(
-            &format!(
-                "cannot restore {} over {}",
-                prev.display(),
-                location.binary.display()
-            ),
-            &error,
-        )
-    })?;
-    refresh_marker(probe.env, location, &backup);
+
+    sweep_retired_files(&location.bin_dir);
+    let retired_exe = restore_from_prev_step(&location.binary, &prev)?;
+    let retired_com = if let Some((comp_bin, comp_prev)) = &companion_restore {
+        match restore_from_prev_step(comp_bin, comp_prev) {
+            Ok(retired) => retired,
+            Err(failure) => {
+                let _ = std::fs::rename(&location.binary, &prev);
+                if let Some(ref ret_exe) = retired_exe {
+                    let _ = std::fs::rename(ret_exe, &location.binary);
+                }
+                return Err(failure);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ret_exe) = retired_exe {
+        let _ = remove_fn(&ret_exe);
+    }
+    if let Some(ret_com) = retired_com {
+        let _ = remove_fn(&ret_com);
+    }
+
+    refresh_marker(env, location, &backup);
     println!("rolled back to bitty {backup}");
     println!("  binary: {}", location.binary.display());
+    if let Some((comp_bin, _)) = &companion_restore {
+        println!("  companion: {}", comp_bin.display());
+    }
     Ok(EXIT_OK)
 }
 
@@ -2199,6 +2795,7 @@ fn unknown_channel_message() -> String {
     format!(
         "cannot detect how bitty was installed. Upgrade manually:\n\
          \x20 install script: curl -fsSL https://cdn.bitty.run/install/install.sh | bash\n\
+         \x20 Windows script: irm https://cdn.bitty.run/install/install.ps1 | iex\n\
          \x20 Homebrew:       brew upgrade bitty\n\
          \x20 Scoop:          scoop update bitty\n\
          \x20 package manager: use your distribution's upgrade command\n\
@@ -3095,5 +3692,597 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bitty-aarch64-
             Channel::Scoop.delegated_argv(None, None),
             Some(vec!["scoop".into(), "update".into(), "bitty".into()])
         );
+    }
+
+    fn sha256_bytes_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for index in 0..digest.len() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{:02x}", digest[index]);
+        }
+        hex
+    }
+
+    fn count_retired_files(bin_dir: &Path) -> usize {
+        std::fs::read_dir(bin_dir)
+            .expect("read bin dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(RETIRED_PREFIX) && name.ends_with(RETIRED_SUFFIX)
+                })
+            })
+            .count()
+    }
+
+    fn assert_no_staged_files(bin_dir: &Path) {
+        for entry in std::fs::read_dir(bin_dir).expect("read bin dir") {
+            let name = entry.expect("dir entry").file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".bitty-upgrade."),
+                "staged file leaked: {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_asset_and_companion_names_carry_exe_suffixes() {
+        for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            assert_eq!(
+                asset_name_for_triple(Channel::Script, triple),
+                format!("bitty-{triple}.exe")
+            );
+            assert_eq!(
+                companion_asset_name_for_triple(Channel::Script, triple),
+                Some(format!("bitty-com-{triple}.exe"))
+            );
+        }
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+        ] {
+            assert_eq!(
+                asset_name_for_triple(Channel::Script, triple),
+                format!("bitty-{triple}")
+            );
+            assert_eq!(
+                companion_asset_name_for_triple(Channel::Script, triple),
+                None
+            );
+        }
+        assert_eq!(
+            asset_name_for_triple(Channel::AppImage, "x86_64-unknown-linux-gnu"),
+            "bitty-x86_64-unknown-linux-gnu.AppImage"
+        );
+        assert_eq!(
+            companion_asset_name_for_triple(Channel::AppImage, "x86_64-unknown-linux-gnu"),
+            None
+        );
+    }
+
+    #[test]
+    fn rename_aside_retires_locked_backup_and_sweeps_stale_retired_files() {
+        let scratch = Scratch::new("rename-aside-state-machine");
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        let binary = bin_dir.join("bitty.exe");
+        let prev = prev_path(&binary).expect("prev path");
+        std::fs::write(&binary, b"v2-running").expect("write v2");
+        std::fs::write(&prev, b"v1-still-running").expect("write locked v1 prev");
+
+        let staged = staged_path(&bin_dir);
+        std::fs::write(&staged, b"v3-staged").expect("write v3 staged");
+
+        // Simulate Windows sharing violation when removing an executing `.prev`:
+        // `swap_rename_aside_with` must retire `prev` to `.bitty-retired.*.old`,
+        // move `binary -> prev`, and promote `staged -> binary`.
+        let mut locked_remove = |_path: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated sharing violation on running executable",
+            ))
+        };
+        let had_prev = swap_rename_aside_with(&staged, &binary, &prev, true, &mut locked_remove)
+            .expect("rename-aside swap succeeds while prev is locked");
+        assert!(had_prev);
+        assert_eq!(std::fs::read(&binary).expect("read v3"), b"v3-staged");
+        assert_eq!(std::fs::read(&prev).expect("read v2 prev"), b"v2-running");
+        assert!(!staged.exists());
+        assert_eq!(
+            count_retired_files(&bin_dir),
+            1,
+            "locked prev must be retired to .bitty-retired.*.old"
+        );
+
+        // Unrelated files and directories matching the retired pattern must
+        // survive `sweep_retired_files`; regular retired files are removed.
+        let keep_file = bin_dir.join("bitty.ico");
+        std::fs::write(&keep_file, b"icon").expect("write icon");
+        let retired_dir = bin_dir.join(".bitty-retired.dir.0.old");
+        std::fs::create_dir_all(&retired_dir).expect("create retired-shaped dir");
+
+        sweep_retired_files(&bin_dir);
+        assert_eq!(count_retired_files(&bin_dir), 1, "dir stays, file gone");
+        assert!(retired_dir.is_dir());
+        assert!(keep_file.is_file());
+    }
+
+    #[test]
+    fn windows_self_update_dry_run_exits_zero_and_touches_nothing() {
+        let scratch = Scratch::new("win-dry-run");
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let exe = bin_dir.join("bitty.exe");
+        let com = bin_dir.join("bitty.com");
+        std::fs::write(&exe, b"old-exe").expect("write old exe");
+        std::fs::write(&com, b"old-com").expect("write old com");
+
+        let detection = Detection {
+            channel: Channel::Script,
+            evidence: "test".to_string(),
+            location: Some(Location::for_binary(exe.clone())),
+            helper: None,
+        };
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let lookup = |key: &str| empty_env.get(key).cloned();
+        let running = Semver::parse("0.0.49").expect("running");
+        let latest = Semver::parse("0.0.50").expect("latest");
+
+        let code = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            true,
+            "x86_64-pc-windows-msvc",
+            true,
+            || panic!("dry-run must never fetch SHA256SUMS"),
+            |_url, _dest| panic!("dry-run must never download assets"),
+            |_path| panic!("dry-run must never probe versions"),
+            |_path| panic!("dry-run must never remove files"),
+        )
+        .expect("Windows --dry-run must succeed with EXIT_OK");
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(std::fs::read(&exe).expect("exe untouched"), b"old-exe");
+        assert_eq!(std::fs::read(&com).expect("com untouched"), b"old-com");
+        assert!(!bin_dir.join("bitty.exe.prev").exists());
+        assert!(!bin_dir.join("bitty.com.prev").exists());
+    }
+
+    #[test]
+    fn windows_self_update_swaps_both_binaries_and_rolls_back_cleanly_on_failures() {
+        let scratch = Scratch::new("win-self-update");
+        let bin_dir = scratch.join("prefix/bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let data_dir = scratch.join("data");
+        let exe = bin_dir.join("bitty.exe");
+        let com = bin_dir.join("bitty.com");
+        let exe_prev = bin_dir.join("bitty.exe.prev");
+        let com_prev = bin_dir.join("bitty.com.prev");
+
+        let old_exe_bytes = b"exe-0.0.49".to_vec();
+        let old_com_bytes = b"com-0.0.49".to_vec();
+        std::fs::write(&exe, &old_exe_bytes).expect("write exe");
+        std::fs::write(&com, &old_com_bytes).expect("write com");
+
+        let marker_file = data_dir.join("bitty").join("install.json");
+        let initial_marker = Marker {
+            channel: "script".to_string(),
+            prefix: scratch.join("prefix").display().to_string(),
+            bin_dir: bin_dir.display().to_string(),
+            version: "0.0.49".to_string(),
+            binary_sha256: sha256_bytes_hex(&old_exe_bytes),
+            installed_at: "2026-12-01T00:00:00Z".to_string(),
+        };
+        initial_marker.write(&marker_file).expect("write marker");
+
+        let env = env_map(&[
+            ("XDG_DATA_HOME", &data_dir.display().to_string()),
+            ("LOCALAPPDATA", &data_dir.display().to_string()),
+        ]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let detection = Detection {
+            channel: Channel::Script,
+            evidence: "test".to_string(),
+            location: Some(Location::for_binary(exe.clone())),
+            helper: None,
+        };
+        let running = Semver::parse("0.0.49").expect("running");
+        let latest = Semver::parse("0.0.50").expect("latest");
+        let triple = "x86_64-pc-windows-msvc";
+        let exe_asset = "bitty-x86_64-pc-windows-msvc.exe";
+        let com_asset = "bitty-com-x86_64-pc-windows-msvc.exe";
+        let new_exe_bytes = b"exe-0.0.50".to_vec();
+        let new_com_bytes = b"com-0.0.50".to_vec();
+        let new_exe_sha = sha256_bytes_hex(&new_exe_bytes);
+        let new_com_sha = sha256_bytes_hex(&new_com_bytes);
+
+        // 1. Missing companion digest in SHA256SUMS fails closed BEFORE any download.
+        let err = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            false,
+            triple,
+            true,
+            || Ok(format!("{new_exe_sha}  {exe_asset}\n")),
+            |_url, _dest| panic!("must fail closed before downloading when companion sum missing"),
+            |_path| unreachable!(),
+            |path| std::fs::remove_file(path),
+        )
+        .expect_err("missing companion SHA256SUMS entry must fail closed");
+        assert_eq!(err.code, EXIT_GENERIC);
+        assert!(err.message.contains(com_asset), "{}", err.message);
+        assert_eq!(std::fs::read(&exe).expect("exe"), old_exe_bytes);
+        assert_eq!(std::fs::read(&com).expect("com"), old_com_bytes);
+
+        // 2. Checksum mismatch on companion cleans up BOTH staged files and leaves
+        //    installed binaries untouched.
+        let full_sums = format!("{new_exe_sha}  {exe_asset}\n{new_com_sha}  {com_asset}\n");
+        let err = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            false,
+            triple,
+            true,
+            || Ok(full_sums.clone()),
+            |url, dest| {
+                if url.ends_with(exe_asset) {
+                    std::fs::write(dest, &new_exe_bytes).expect("stage exe");
+                } else {
+                    std::fs::write(dest, b"corrupted-com").expect("stage bad com");
+                }
+                Ok(())
+            },
+            |_path| unreachable!(),
+            |path| std::fs::remove_file(path),
+        )
+        .expect_err("companion checksum mismatch must fail closed");
+        assert_eq!(err.code, EXIT_GENERIC);
+        assert!(err.message.contains("checksum mismatch"), "{}", err.message);
+        assert_no_staged_files(&bin_dir);
+        assert_eq!(std::fs::read(&exe).expect("exe"), old_exe_bytes);
+        assert_eq!(std::fs::read(&com).expect("com"), old_com_bytes);
+        assert!(!exe_prev.exists());
+        assert!(!com_prev.exists());
+
+        // 3. Post-swap `--version` smoke failure rolls back BOTH `bitty.exe` and
+        //    `bitty.com` cleanly even when `remove_file` fails with sharing violation.
+        let err = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            false,
+            triple,
+            true,
+            || Ok(full_sums.clone()),
+            |url, dest| {
+                if url.ends_with(exe_asset) {
+                    std::fs::write(dest, &new_exe_bytes).expect("stage exe");
+                } else {
+                    std::fs::write(dest, &new_com_bytes).expect("stage com");
+                }
+                Ok(())
+            },
+            |path| {
+                if path == com {
+                    Err(Failure::new(EXIT_GENERIC, "companion smoke failed"))
+                } else {
+                    Ok(latest)
+                }
+            },
+            |_path| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated AV lock",
+                ))
+            },
+        )
+        .expect_err("failed companion smoke must roll back both binaries");
+        assert_eq!(err.code, EXIT_GENERIC);
+        assert!(err.message.contains("rolled back"), "{}", err.message);
+        assert_eq!(std::fs::read(&exe).expect("exe restored"), old_exe_bytes);
+        assert_eq!(std::fs::read(&com).expect("com restored"), old_com_bytes);
+        assert!(!exe_prev.exists());
+        assert!(!com_prev.exists());
+        assert_eq!(
+            Marker::read(&marker_file).expect("marker").version,
+            "0.0.49"
+        );
+
+        // 4. Happy-path upgrade sweeps earlier retired files, swaps both binaries
+        //    via rename-aside, probes both, and refreshes `install.json`.
+        let code = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            false,
+            triple,
+            true,
+            || Ok(full_sums.clone()),
+            |url, dest| {
+                if url.ends_with(exe_asset) {
+                    std::fs::write(dest, &new_exe_bytes).expect("stage exe");
+                } else {
+                    std::fs::write(dest, &new_com_bytes).expect("stage com");
+                }
+                Ok(())
+            },
+            |_path| Ok(latest),
+            |path| std::fs::remove_file(path),
+        )
+        .expect("Windows self_update succeeds");
+        assert_eq!(code, EXIT_OK);
+        assert_no_staged_files(&bin_dir);
+        assert_eq!(count_retired_files(&bin_dir), 0, "retired files swept");
+        assert_eq!(std::fs::read(&exe).expect("new exe"), new_exe_bytes);
+        assert_eq!(std::fs::read(&com).expect("new com"), new_com_bytes);
+        assert_eq!(std::fs::read(&exe_prev).expect("exe.prev"), old_exe_bytes);
+        assert_eq!(std::fs::read(&com_prev).expect("com.prev"), old_com_bytes);
+        let refreshed = Marker::read(&marker_file).expect("refreshed marker");
+        assert_eq!(refreshed.version, "0.0.50");
+        assert_eq!(refreshed.binary_sha256, new_exe_sha);
+
+        // 5. `--rollback --dry-run` exits 0 without consuming `.prev` backups.
+        let code = rollback_install_with(
+            &lookup,
+            &detection,
+            true,
+            true,
+            |path| {
+                assert_eq!(path, exe_prev);
+                Ok(running)
+            },
+            |_path| panic!("dry-run rollback must not remove files"),
+        )
+        .expect("Windows rollback dry-run succeeds");
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(std::fs::read(&exe).expect("exe"), new_exe_bytes);
+        assert_eq!(std::fs::read(&com).expect("com"), new_com_bytes);
+        assert!(exe_prev.exists());
+        assert!(com_prev.exists());
+
+        // 6. Live `--rollback` while both `bitty.exe` and `bitty.com` are running
+        //    (`remove_file` fails with PermissionDenied): retires both running
+        //    binaries to `.bitty-retired.*.old`, restores `.prev`, and updates
+        //    `install.json`.
+        let code = rollback_install_with(
+            &lookup,
+            &detection,
+            false,
+            true,
+            |path| {
+                assert_eq!(path, exe_prev);
+                Ok(running)
+            },
+            |_path| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "running binary cannot be unlinked on Windows",
+                ))
+            },
+        )
+        .expect("Windows live rollback succeeds while running");
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(std::fs::read(&exe).expect("restored exe"), old_exe_bytes);
+        assert_eq!(std::fs::read(&com).expect("restored com"), old_com_bytes);
+        assert!(!exe_prev.exists());
+        assert!(!com_prev.exists());
+        assert_eq!(
+            count_retired_files(&bin_dir),
+            2,
+            "both running binaries moved to retired slots"
+        );
+        let rolled_back_marker = Marker::read(&marker_file).expect("rolled back marker");
+        assert_eq!(rolled_back_marker.version, "0.0.49");
+        assert_eq!(
+            rolled_back_marker.binary_sha256,
+            sha256_bytes_hex(&old_exe_bytes)
+        );
+
+        // Once the processes exit, `sweep_retired_files` cleans both retired slots.
+        sweep_retired_files(&bin_dir);
+        assert_eq!(count_retired_files(&bin_dir), 0);
+    }
+
+    #[test]
+    fn windows_self_update_repairs_missing_companion_and_cleans_up_if_smoke_fails() {
+        let scratch = Scratch::new("win-missing-com");
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let exe = bin_dir.join("bitty.exe");
+        let com = bin_dir.join("bitty.com");
+        std::fs::write(&exe, b"exe-v1").expect("write exe");
+
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let lookup = |key: &str| empty_env.get(key).cloned();
+        let detection = Detection {
+            channel: Channel::Script,
+            evidence: "test".to_string(),
+            location: Some(Location::for_binary(exe.clone())),
+            helper: None,
+        };
+        let running = Semver::parse("0.0.49").expect("running");
+        let latest = Semver::parse("0.0.50").expect("latest");
+        let triple = "aarch64-pc-windows-msvc";
+        let exe_asset = "bitty-aarch64-pc-windows-msvc.exe";
+        let com_asset = "bitty-com-aarch64-pc-windows-msvc.exe";
+        let new_exe = b"exe-v2";
+        let new_com = b"com-v2";
+        let sums = format!(
+            "{}  {exe_asset}\n{}  {com_asset}\n",
+            sha256_bytes_hex(new_exe),
+            sha256_bytes_hex(new_com)
+        );
+
+        // Smoke failure when `bitty.com` did not previously exist must remove the
+        // newly installed `bitty.com` and restore `bitty.exe`.
+        let err = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            false,
+            triple,
+            true,
+            || Ok(sums.clone()),
+            |url, dest| {
+                if url.ends_with(exe_asset) {
+                    std::fs::write(dest, new_exe).expect("stage exe");
+                } else {
+                    std::fs::write(dest, new_com).expect("stage com");
+                }
+                Ok(())
+            },
+            |_path| Err(Failure::new(EXIT_GENERIC, "bad smoke")),
+            |path| std::fs::remove_file(path),
+        )
+        .expect_err("smoke failure");
+        assert!(err.message.contains("rolled back"));
+        assert_eq!(std::fs::read(&exe).expect("exe"), b"exe-v1");
+        assert!(
+            !com.exists(),
+            "newly added bitty.com must be removed on rollback"
+        );
+        assert!(!bin_dir.join("bitty.com.prev").exists());
+
+        // Subsequent clean upgrade installs `bitty.com` without fabricating `bitty.com.prev`.
+        let code = self_update_with(
+            &lookup,
+            &detection,
+            "https://cdn.bitty.run",
+            "v0.0.50",
+            running,
+            latest,
+            false,
+            triple,
+            true,
+            || Ok(sums),
+            |url, dest| {
+                if url.ends_with(exe_asset) {
+                    std::fs::write(dest, new_exe).expect("stage exe");
+                } else {
+                    std::fs::write(dest, new_com).expect("stage com");
+                }
+                Ok(())
+            },
+            |_path| Ok(latest),
+            |path| std::fs::remove_file(path),
+        )
+        .expect("repair upgrade succeeds");
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(std::fs::read(&exe).expect("exe"), new_exe);
+        assert_eq!(std::fs::read(&com).expect("com"), new_com);
+        assert_eq!(
+            std::fs::read(bin_dir.join("bitty.exe.prev")).expect("exe.prev"),
+            b"exe-v1"
+        );
+        assert!(!bin_dir.join("bitty.com.prev").exists());
+    }
+
+    /// Real NTFS `SEC_IMAGE` test on Windows CI: spawns genuine running PE
+    /// processes at `bitty.exe` and `bitty.exe.prev` and proves rename-aside
+    /// upgrade and rollback succeed while both executables are actively mapped
+    /// by the Windows kernel.
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_replaces_and_rolls_back_actively_executing_pe_binaries() {
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot on Windows");
+        let ping_src = PathBuf::from(system_root).join("System32").join("PING.EXE");
+        if !ping_src.is_file() {
+            return;
+        }
+        let scratch = Scratch::new("ntfs-live-pe");
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let live_exe = bin_dir.join("bitty.exe");
+        let prev_exe = bin_dir.join("bitty.exe.prev");
+        std::fs::copy(&ping_src, &live_exe).expect("copy v2 live exe");
+        std::fs::copy(&ping_src, &prev_exe).expect("copy v1 prev exe");
+
+        let mut child_v1 = Command::new(&prev_exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn running prev exe");
+        let mut child_v2 = Command::new(&live_exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn running live exe");
+
+        let result = std::panic::catch_unwind(|| {
+            // Confirm Windows actually blocks direct deletion of the running PE.
+            assert!(
+                std::fs::remove_file(&live_exe).is_err(),
+                "NTFS must block direct deletion of an executing PE image"
+            );
+
+            let staged = staged_path(&bin_dir);
+            std::fs::write(&staged, b"v3-payload").expect("write staged v3");
+            let had_prev =
+                swap_rename_aside_with(&staged, &live_exe, &prev_exe, true, &mut |path| {
+                    std::fs::remove_file(path)
+                })
+                .expect("rename-aside swap must succeed while both live and prev are executing");
+            assert!(had_prev);
+            assert_eq!(std::fs::read(&live_exe).expect("read v3"), b"v3-payload");
+            assert!(prev_exe.is_file(), "running v2 now occupies bitty.exe.prev");
+            assert_eq!(
+                count_retired_files(&bin_dir),
+                1,
+                "running v1 was retired to .bitty-retired.*.old"
+            );
+
+            // Rollback while `prev_exe` (v2) is still executing promotes it back
+            // to `bitty.exe` cleanly.
+            let retired_v3 =
+                restore_from_prev_step(&live_exe, &prev_exe).expect("restore running prev_exe");
+            if let Some(ret) = retired_v3 {
+                let _ = std::fs::remove_file(ret);
+            }
+            assert!(live_exe.is_file());
+            assert!(!prev_exe.exists());
+        });
+
+        let _ = child_v1.kill();
+        let _ = child_v1.wait();
+        let _ = child_v2.kill();
+        let _ = child_v2.wait();
+
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+
+        sweep_retired_files(&bin_dir);
+        assert_eq!(count_retired_files(&bin_dir), 0);
     }
 }

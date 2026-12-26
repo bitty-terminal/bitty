@@ -6970,6 +6970,131 @@ fn startup_window_config_attaches_embedded_window_icon() {
     );
 }
 
+struct RecordingTitlebarSink {
+    applied: std::rc::Rc<std::cell::RefCell<Vec<bitty_platform::TitlebarColors>>>,
+}
+
+impl crate::terminal_app::OsTitlebarSink for RecordingTitlebarSink {
+    fn set_os_titlebar_colors(&self, colors: bitty_platform::TitlebarColors) {
+        self.applied.borrow_mut().push(colors);
+    }
+}
+
+#[test]
+fn window_config_populates_titlebar_colors_for_dark_and_light_themes() {
+    // CTX-1942 (bitty#3331): primary and secondary windows derive their native
+    // titlebar background and text colors from the active runtime ThemePalette.
+    let dark_rt = bitty_runtime::Runtime::with_defaults().expect("dark runtime builds");
+    let dark_app = TerminalApp::with_theme(
+        dark_rt,
+        "bitty-dark",
+        "default",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    let dark_colors = dark_app
+        .window_config()
+        .titlebar_colors()
+        .expect("dark WindowConfig must populate titlebar_colors");
+    assert_eq!(
+        dark_colors,
+        bitty_platform::TitlebarColors::new([0x1E, 0x1E, 0x2E], [0xCD, 0xD6, 0xF4])
+    );
+    assert!(bitty_platform::is_dark_rgb(dark_colors.background));
+
+    let mut light_effective = bitty_config::EffectiveConfig::default();
+    light_effective.appearance.theme = Some(String::from("github-light"));
+    let light_cfg =
+        crate::config_cli::runtime_config_from_effective(&light_effective).expect("light config");
+    let light_rt = bitty_runtime::Runtime::new(light_cfg).expect("light runtime builds");
+    let light_app = TerminalApp::with_theme(
+        light_rt,
+        "github-light",
+        "file",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    let light_colors = light_app
+        .window_config()
+        .titlebar_colors()
+        .expect("light WindowConfig must populate titlebar_colors");
+    assert_eq!(
+        light_colors,
+        bitty_platform::TitlebarColors::new([0xFF, 0xFF, 0xFF], [0x1F, 0x23, 0x28])
+    );
+    assert!(!bitty_platform::is_dark_rgb(light_colors.background));
+}
+
+#[test]
+fn live_theme_updates_sync_titlebar_colors_without_steady_frame_churn() {
+    // CTX-1942 (bitty#3331): live reload (`apply_live` + `adopt_live_config`),
+    // OS appearance swaps (`apply_system_appearance`), and authorized dynamic
+    // OSC 10/11 overrides must each synchronize titlebar colors once, while
+    // unchanged ticks emit zero updates.
+    let _ = crate::config_reload::take_app_adoption();
+    let rt = bitty_runtime::Runtime::with_defaults().expect("runtime builds");
+    let mut app = TerminalApp::with_theme(
+        rt,
+        "bitty-dark",
+        "default",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    let applied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    app.set_os_titlebar_sink(Box::new(RecordingTitlebarSink {
+        applied: std::rc::Rc::clone(&applied),
+    }));
+
+    // Steady tick with unchanged startup palette: zero DWM churn.
+    let _ = app.drive_tick();
+    assert!(applied.borrow().is_empty());
+    assert_eq!(app.window.titlebar_color_applies, 0);
+
+    // 1. Live config reload to github-light.
+    let mut light = bitty_config::EffectiveConfig::default();
+    light.appearance.theme = Some(String::from("github-light"));
+    crate::config_reload::apply_live(&mut app.runtime.borrow_mut(), &light)
+        .expect("light reload applies");
+    let adoption = crate::config_reload::take_app_adoption().expect("app adoption stashed");
+    app.adopt_live_config(adoption);
+    let expected_light =
+        bitty_platform::TitlebarColors::new([0xFF, 0xFF, 0xFF], [0x1F, 0x23, 0x28]);
+    assert_eq!(applied.borrow().as_slice(), &[expected_light]);
+    assert_eq!(app.window.titlebar_color_applies, 1);
+
+    // Subsequent tick must not re-apply the same colors.
+    let _ = app.drive_tick();
+    assert_eq!(app.window.titlebar_color_applies, 1);
+
+    // 2. Dual-theme OS appearance toggle (`light:github-light,dark:dracula`).
+    let mut dual = bitty_config::EffectiveConfig::default();
+    dual.appearance.theme = Some(String::from("light:github-light,dark:dracula"));
+    assert!(
+        app.runtime
+            .borrow_mut()
+            .apply_system_appearance(&dual, bitty_platform::SystemAppearance::Dark)
+    );
+    app.sync_window_titlebar_colors();
+    let dracula = bitty_config::theme::resolve_theme(Some("dracula"));
+    let expected_dracula =
+        bitty_platform::TitlebarColors::new(dracula.background, dracula.foreground);
+    assert_eq!(app.window.titlebar_color_applies, 2);
+    assert_eq!(applied.borrow().last().copied(), Some(expected_dracula));
+
+    // 3. Authorized OSC 11 dynamic background override updates on tick and
+    // propagates into `window_config()` for newly opened secondary windows.
+    {
+        let mut runtime = app.runtime.borrow_mut();
+        runtime.set_osc_color_set_allowed(true);
+        runtime.handle_pty_bytes(b"\x1b]11;#123456\x07");
+    }
+    let _ = app.drive_tick();
+    let expected_osc = bitty_platform::TitlebarColors::new([0x12, 0x34, 0x56], dracula.foreground);
+    assert_eq!(app.window.titlebar_color_applies, 3);
+    assert_eq!(applied.borrow().last().copied(), Some(expected_osc));
+    assert_eq!(app.window_config().titlebar_colors(), Some(expected_osc));
+}
+
 #[test]
 fn parse_config_subcommands() {
     let p = parse_args(&args_of(&["bitty", "config", "check"]));

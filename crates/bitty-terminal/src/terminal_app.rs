@@ -544,6 +544,19 @@ impl OsCursorSink for WindowHandle {
     }
 }
 
+/// Test-only recording boundary for native titlebar color synchronization
+/// (`CTX-1942`, `bitty#3331`).
+///
+/// Production pushes directly to `WindowState::handle` and every registered
+/// secondary window in `TerminalApp::windows`; headless tests install a
+/// recording double here to observe the exact `TitlebarColors` sequence
+/// without opening an OS window.
+#[cfg(test)]
+pub(crate) trait OsTitlebarSink {
+    /// Records one change-gated titlebar color synchronization.
+    fn set_os_titlebar_colors(&self, colors: bitty_platform::TitlebarColors);
+}
+
 /// OS-window bookkeeping coalesced out of `TerminalApp` (CTX-0481 state
 /// slimming): the handle, its identity, the resolved static title, opacity,
 /// and the IME/title synchronization counters all move together and share
@@ -601,10 +614,25 @@ pub(crate) struct WindowState {
     /// production sets this when the window handle is created, and tests
     /// install a recording double through `TerminalApp::set_os_cursor_sink`.
     pub(crate) os_cursor_sink: Option<Box<dyn OsCursorSink>>,
+    /// Last native titlebar color pair synchronized from the active runtime
+    /// background/foreground (`CTX-1942`, `bitty#3331`). Seeded from the
+    /// startup runtime palette so window creation via `window_config()` does
+    /// not duplicate DWM calls on the first idle tick, while any subsequent
+    /// live theme or `OSC 10`/`OSC 11` change updates all open windows once.
+    pub(crate) last_applied_titlebar_colors: Option<bitty_platform::TitlebarColors>,
+    /// Count of runtime titlebar color updates after startup (`CTX-1942`).
+    pub(crate) titlebar_color_applies: u64,
+    /// Headless test observer for [`TerminalApp::sync_window_titlebar_colors`].
+    #[cfg(test)]
+    pub(crate) os_titlebar_sink: Option<Box<dyn OsTitlebarSink>>,
 }
 
 impl WindowState {
-    fn new(theme_name: &str, source: &str) -> Self {
+    fn new(
+        theme_name: &str,
+        source: &str,
+        initial_titlebar_colors: bitty_platform::TitlebarColors,
+    ) -> Self {
         Self {
             title: window_title_for_theme(theme_name, source),
             theme_source: source.to_string(),
@@ -619,6 +647,10 @@ impl WindowState {
             last_applied_cursor: None,
             cursor_applies: 0,
             os_cursor_sink: None,
+            last_applied_titlebar_colors: Some(initial_titlebar_colors),
+            titlebar_color_applies: 0,
+            #[cfg(test)]
+            os_titlebar_sink: None,
         }
     }
 }
@@ -1375,12 +1407,13 @@ impl TerminalApp {
         // the two startup reads below take it through a `borrow()` guard and
         // the field stores the same handle the app drives for its lifetime.
         let event_tracker = EventTracker::from_runtime(&runtime.borrow());
+        let initial_titlebar_colors = Self::titlebar_colors_for_runtime(&runtime.borrow());
         let stall_watchdog =
             StallWatchdog::from_env(std::sync::Arc::clone(runtime.borrow().hang_gauges()));
         let memory_report = crate::memory_report::MemoryReportDump::from_env();
         Self {
             runtime,
-            window: WindowState::new(theme_name, source),
+            window: WindowState::new(theme_name, source, initial_titlebar_colors),
             windows: crate::window_registry::WindowRegistry::new(),
             pending_new_windows: 0,
             pending_plugin_scratchpad: None,
@@ -1453,11 +1486,12 @@ impl TerminalApp {
         // CTX-1929: same shared-handle shape as [`Self::with_theme`].
         let runtime = std::rc::Rc::new(std::cell::RefCell::new(runtime));
         let event_tracker = EventTracker::from_runtime(&runtime.borrow());
+        let initial_titlebar_colors = Self::titlebar_colors_for_runtime(&runtime.borrow());
         let stall_watchdog =
             StallWatchdog::from_env(std::sync::Arc::clone(runtime.borrow().hang_gauges()));
         Self {
             runtime,
-            window: WindowState::new(theme_name, source),
+            window: WindowState::new(theme_name, source, initial_titlebar_colors),
             windows: crate::window_registry::WindowRegistry::new(),
             pending_new_windows: 0,
             pending_plugin_scratchpad: None,
@@ -2395,6 +2429,7 @@ impl TerminalApp {
             }
         }
         self.refresh_theme_title(&adoption.theme_name);
+        self.sync_window_titlebar_colors();
     }
 
     /// Rebuilds the base window title for a live theme change (CTX-0898).
@@ -2841,6 +2876,10 @@ impl TerminalApp {
         // moves, pane exits, and RIS resets all converge on the OS pointer
         // without extra plumbing.
         self.sync_cursor_icon();
+        // CTX-1942 (bitty#3331): change-gated native titlebar color sync so
+        // dynamic OSC 10/11 overrides, resets, and reload rollbacks also
+        // converge across all open windows with zero steady-frame churn.
+        self.sync_window_titlebar_colors();
         if let Some(present) = stats {
             self.note_presented(&present);
         }
@@ -4914,14 +4953,24 @@ impl TerminalApp {
         };
         let backend = plugin_runtime.theme_persist_backend();
         let requests = plugin_runtime.drain_theme_requests();
+        let mut changed = false;
         for queued in requests {
             let scrutinee = self
                 .runtime
                 .borrow_mut()
                 .apply_theme_request(&queued, &backend);
-            if let Err(error) = scrutinee {
-                crate::logging::warn(|| format!("bitty: plugin theme request dropped ({error})"));
+            match scrutinee {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(error) => {
+                    crate::logging::warn(|| {
+                        format!("bitty: plugin theme request dropped ({error})")
+                    });
+                }
             }
+        }
+        if changed {
+            self.sync_window_titlebar_colors();
         }
     }
 
@@ -5648,6 +5697,57 @@ impl TerminalApp {
         self.window.os_cursor_sink = Some(sink);
     }
 
+    /// Installs a test observer for [`Self::sync_window_titlebar_colors`]
+    /// (`CTX-1942`).
+    #[cfg(test)]
+    pub(crate) fn set_os_titlebar_sink(&mut self, sink: Box<dyn OsTitlebarSink>) {
+        self.window.os_titlebar_sink = Some(sink);
+    }
+
+    fn titlebar_colors_for_runtime(runtime: &Runtime) -> bitty_platform::TitlebarColors {
+        let bg = runtime.active_background();
+        let fg = runtime.active_foreground();
+        bitty_platform::TitlebarColors::new([bg[0], bg[1], bg[2]], [fg[0], fg[1], fg[2]])
+    }
+
+    /// Active native titlebar colors derived from the runtime's live default
+    /// background and foreground (`CTX-1942`, `bitty#3331`).
+    ///
+    /// Reads [`Runtime::active_background`] and [`Runtime::active_foreground`]
+    /// so presets, custom `appearance.colors` overlays, dual light/dark swaps,
+    /// plugin theme previews/confirms, and authorized `OSC 10`/`OSC 11`
+    /// dynamic color overrides all share one source of truth.
+    pub(crate) fn active_titlebar_colors(&self) -> bitty_platform::TitlebarColors {
+        Self::titlebar_colors_for_runtime(&self.runtime.borrow())
+    }
+
+    /// Change-gated push of [`Self::active_titlebar_colors`] to the primary
+    /// window handle and every registered secondary window (`CTX-1942`,
+    /// `bitty#3331`).
+    pub(crate) fn sync_window_titlebar_colors(&mut self) {
+        let colors = self.active_titlebar_colors();
+        if self.window.last_applied_titlebar_colors == Some(colors) {
+            return;
+        }
+        self.window.last_applied_titlebar_colors = Some(colors);
+        self.window.titlebar_color_applies += 1;
+        let primary_id = self.window.handle.as_ref().map(|handle| {
+            handle.set_titlebar_colors(colors);
+            handle.id()
+        });
+        for id in self.windows.ids() {
+            if Some(id) != primary_id {
+                if let Some(row) = self.windows.get(id) {
+                    row.handle.set_titlebar_colors(colors);
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(sink) = self.window.os_titlebar_sink.as_ref() {
+            sink.set_os_titlebar_colors(colors);
+        }
+    }
+
     /// Live OSC 8 click-to-open consumer (CTX-0577, M1-17 / issue #1143).
     ///
     /// Called after a mouse event when the runtime has armed a hyperlink
@@ -5685,14 +5785,15 @@ impl TerminalApp {
     /// [`WindowConfig`] for a window this app asks the platform to create.
     ///
     /// The startup window and every `new_window` request build their config
-    /// here, so a second window inherits the live title, opacity, and blur
-    /// instead of platform defaults.
+    /// here, so a second window inherits the live title, opacity, blur, and
+    /// active theme titlebar colors instead of platform defaults.
     pub(crate) fn window_config(&self) -> WindowConfig {
         WindowConfig::new()
             .with_title(self.window.title.clone())
             .with_inner_size(Self::default_window_size())
             .with_opacity(self.window.opacity)
             .with_blur_radius(self.window.blur_radius)
+            .with_titlebar_colors(self.active_titlebar_colors())
             .with_visible(true)
     }
 
@@ -6117,6 +6218,8 @@ impl TerminalApp {
         }
         // The promoted window is the one the hot path addresses from now on.
         handle.set_ime_allowed(true);
+        let active_titlebar_colors = self.active_titlebar_colors();
+        handle.set_titlebar_colors(active_titlebar_colors);
         self.window.handle = Some(handle.clone());
         self.window.id = Some(survivor);
         self.window.os_title_sink = Some(Box::new(handle.clone()));
@@ -6126,6 +6229,7 @@ impl TerminalApp {
         self.window.ime_cursor_area = None;
         self.window.last_applied_title = None;
         self.window.last_applied_cursor = None;
+        self.window.last_applied_titlebar_colors = Some(active_titlebar_colors);
         self.windows.mark_attached(survivor);
         self.deferred_window_surfaces
             .retain(|pending| *pending != survivor);
@@ -6980,11 +7084,13 @@ impl TerminalApp {
                 // `DisplayUnavailable` mapping).
                 if self.window.handle.is_none() {
                     let config = self.window_config();
+                    let created_titlebar_colors = config.titlebar_colors();
                     self.watchdog_phase(Phase::WindowCreate);
                     match ctx.create_window(config) {
                         Ok(handle) => {
                             let id = handle.id();
                             self.window.id = Some(id);
+                            self.window.last_applied_titlebar_colors = created_titlebar_colors;
                             // CTX-0367: opt the window into platform IME
                             // events (winit defaults to IME disabled, which
                             // is exactly why fcitx5 could not compose).
@@ -7400,6 +7506,7 @@ impl TerminalApp {
                         matches!(appearance, bitty_platform::SystemAppearance::Light);
                     let active = effective.effective_theme_for(prefer_light);
                     self.refresh_theme_title(active.name);
+                    self.sync_window_titlebar_colors();
                     crate::logging::info(|| {
                         format!(
                             "bitty: OS appearance -> {appearance} (theme={})",

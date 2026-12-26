@@ -6225,11 +6225,12 @@ impl TerminalApp {
         self.window.os_title_sink = Some(Box::new(handle.clone()));
         self.window.os_cursor_sink = Some(Box::new(handle));
         // Per-window caches described the window that just closed; clearing
-        // them makes the next title/cursor/IME change apply to the survivor.
+        // them makes the next title/cursor/IME/titlebar sync update every
+        // surviving window (not only the newly promoted handle).
         self.window.ime_cursor_area = None;
         self.window.last_applied_title = None;
         self.window.last_applied_cursor = None;
-        self.window.last_applied_titlebar_colors = Some(active_titlebar_colors);
+        self.window.last_applied_titlebar_colors = None;
         self.windows.mark_attached(survivor);
         self.deferred_window_surfaces
             .retain(|pending| *pending != survivor);

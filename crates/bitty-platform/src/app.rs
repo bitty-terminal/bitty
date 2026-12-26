@@ -892,12 +892,18 @@ fn winit_color_from_rgb(rgb: [u8; 3]) -> winit::platform::windows::Color {
     winit::platform::windows::Color::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-/// Attaches Windows DWM theme and caption/text color attributes prior to
+/// Attaches Windows DWM caption/text color attributes prior to
 /// `CreateWindowExW` (`CTX-1942`, `bitty#3331`).
 ///
+/// Deliberately leaves `preferred_theme` unset (`None`): vendored winit only
+/// dispatches live `WM_SETTINGCHANGE` -> `ThemeChanged` notifications when
+/// `window_state.preferred_theme` is `None`. The Windows 10
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE` fallback is applied post-create in
+/// [`apply_window_titlebar_colors`] via `Window::set_theme(Some(...))`, which
+/// calls `try_theme` directly without latching `preferred_theme`.
+///
 /// Scoped strictly to Windows so Wayland `sctk-adwaita` CSD, X11
-/// `_GTK_THEME_VARIANT`, and macOS `NSWindow.appearance` (which suppresses
-/// live `ThemeChanged` notifications when overridden) remain untouched.
+/// `_GTK_THEME_VARIANT`, and macOS `NSWindow.appearance` remain untouched.
 #[cfg(target_os = "windows")]
 fn apply_titlebar_attributes(
     attributes: WindowAttributes,
@@ -907,7 +913,6 @@ fn apply_titlebar_attributes(
     let Some(colors) = colors else {
         return attributes;
     };
-    let attributes = attributes.with_theme(Some(winit_theme_for_rgb(colors.background)));
     let attributes = WindowsExt::with_title_background_color(
         attributes,
         Some(winit_color_from_rgb(colors.background)),
@@ -1486,25 +1491,19 @@ mod tests {
 
         let dark_attrs = dark_cfg.into_attributes();
         let light_attrs = light_cfg.into_attributes();
-        #[cfg(target_os = "windows")]
-        {
-            assert_eq!(dark_attrs.preferred_theme, Some(winit::window::Theme::Dark));
-            assert_eq!(
-                light_attrs.preferred_theme,
-                Some(winit::window::Theme::Light)
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            assert_eq!(
-                dark_attrs.preferred_theme, None,
-                "non-Windows targets must not override preferred_theme"
-            );
-            assert_eq!(
-                light_attrs.preferred_theme, None,
-                "non-Windows targets must not override preferred_theme"
-            );
-        }
+        // Keep preferred_theme unset on every platform: on Windows, vendored
+        // winit suppresses live WM_SETTINGCHANGE -> ThemeChanged notifications
+        // whenever preferred_theme is Some(...), while the Windows 10
+        // DWMWA_USE_IMMERSIVE_DARK_MODE fallback is applied post-create via
+        // Window::set_theme(Some(...)) without latching preferred_theme.
+        assert_eq!(
+            dark_attrs.preferred_theme, None,
+            "titlebar color attributes must not override preferred_theme"
+        );
+        assert_eq!(
+            light_attrs.preferred_theme, None,
+            "titlebar color attributes must not override preferred_theme"
+        );
 
         // Compile-time signature check for WindowHandle::set_titlebar_colors
         // without requiring a live display server.

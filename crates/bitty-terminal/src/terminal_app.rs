@@ -5793,12 +5793,24 @@ impl TerminalApp {
         cfg!(target_os = "windows")
     }
 
+    /// Pure predicate backing [`Self::should_present_before_deferred_spawn`]
+    /// so every guard can be tested without creating a native window.
+    pub(crate) const fn should_present_before_deferred_spawn_for(
+        has_window: bool,
+        presented_frames: u64,
+        has_pending_spawn: bool,
+    ) -> bool {
+        has_window && presented_frames == 0 && has_pending_spawn
+    }
+
     /// Whether `AboutToWait` should present a first frame before running the
     /// deferred startup shell spawn (`CTX-1945`, `bitty#3337`).
     pub(crate) fn should_present_before_deferred_spawn(&self) -> bool {
-        self.window.handle.is_some()
-            && self.presented_frames == 0
-            && self.pending_startup_spawn.is_some()
+        Self::should_present_before_deferred_spawn_for(
+            self.window.handle.is_some(),
+            self.presented_frames,
+            self.pending_startup_spawn.is_some(),
+        )
     }
 
     /// [`WindowConfig`] for a window this app asks the platform to create.

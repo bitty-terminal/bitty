@@ -603,6 +603,7 @@ impl WindowSurfaces {
     /// Returns `true` when the surface existed and `Surface::present`
     /// succeeded. Fail-soft: transient acquire failures or unknown windows
     /// leave the row intact and return `false`.
+    #[must_use]
     pub fn present_clear(&self, window: WindowId, gpu: &GpuContext) -> bool {
         self.rows
             .iter()

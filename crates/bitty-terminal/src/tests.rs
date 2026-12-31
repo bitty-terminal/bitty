@@ -6992,6 +6992,21 @@ fn window_config_defers_visibility_only_on_windows() {
 
 #[test]
 fn should_present_before_deferred_spawn_gates_on_window_and_first_frame() {
+    // Exercise each guard independently without requiring a native window.
+    assert!(TerminalApp::should_present_before_deferred_spawn_for(
+        true, 0, true
+    ));
+    assert!(!TerminalApp::should_present_before_deferred_spawn_for(
+        false, 0, true
+    ));
+    assert!(!TerminalApp::should_present_before_deferred_spawn_for(
+        true, 1, true
+    ));
+    assert!(!TerminalApp::should_present_before_deferred_spawn_for(
+        true, 0, false
+    ));
+
+    // Also verify the headless app wiring reports false.
     let rt = bitty_runtime::Runtime::with_defaults().expect("runtime builds");
     let mut app = TerminalApp::with_theme(
         rt,
@@ -7000,15 +7015,8 @@ fn should_present_before_deferred_spawn_gates_on_window_and_first_frame() {
         Vec::new(),
         SpawnSpec::default(),
     );
-    // Headless (no window handle) never triggers the pre-spawn present.
     assert!(!app.should_present_before_deferred_spawn());
     app.defer_startup_shells(false);
-    assert!(!app.should_present_before_deferred_spawn());
-    // With pending_startup_spawn cleared and/or after the first frame it stays false.
-    app.pending_startup_spawn = None;
-    assert!(!app.should_present_before_deferred_spawn());
-    app.defer_startup_shells(false);
-    app.presented_frames = 1;
     assert!(!app.should_present_before_deferred_spawn());
 }
 

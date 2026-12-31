@@ -6970,6 +6970,56 @@ fn startup_window_config_attaches_embedded_window_icon() {
     );
 }
 
+#[test]
+fn window_config_defers_visibility_only_on_windows() {
+    let rt = bitty_runtime::Runtime::with_defaults().expect("runtime builds");
+    let app = TerminalApp::with_theme(
+        rt,
+        bitty_config::theme::DEFAULT_THEME_NAME,
+        "default",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    assert_eq!(
+        TerminalApp::defer_initial_window_visibility(),
+        cfg!(target_os = "windows")
+    );
+    assert_eq!(
+        app.window_config().visible(),
+        !TerminalApp::defer_initial_window_visibility()
+    );
+}
+
+#[test]
+fn should_present_before_deferred_spawn_gates_on_window_and_first_frame() {
+    // Exercise each guard independently without requiring a native window.
+    assert!(TerminalApp::should_present_before_deferred_spawn_for(
+        true, 0, true
+    ));
+    assert!(!TerminalApp::should_present_before_deferred_spawn_for(
+        false, 0, true
+    ));
+    assert!(!TerminalApp::should_present_before_deferred_spawn_for(
+        true, 1, true
+    ));
+    assert!(!TerminalApp::should_present_before_deferred_spawn_for(
+        true, 0, false
+    ));
+
+    // Also verify the headless app wiring reports false.
+    let rt = bitty_runtime::Runtime::with_defaults().expect("runtime builds");
+    let mut app = TerminalApp::with_theme(
+        rt,
+        bitty_config::theme::DEFAULT_THEME_NAME,
+        "default",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    assert!(!app.should_present_before_deferred_spawn());
+    app.defer_startup_shells(false);
+    assert!(!app.should_present_before_deferred_spawn());
+}
+
 struct RecordingTitlebarSink {
     applied: std::rc::Rc<std::cell::RefCell<Vec<bitty_platform::TitlebarColors>>>,
 }

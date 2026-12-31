@@ -597,6 +597,20 @@ impl WindowSurfaces {
         self.release_all_ordered().len()
     }
 
+    /// Presents a single theme-colored clear frame to an attached secondary
+    /// window surface (`CTX-1945`, `bitty#3337`).
+    ///
+    /// Returns `true` when the surface existed and `Surface::present`
+    /// succeeded. Fail-soft: transient acquire failures or unknown windows
+    /// leave the row intact and return `false`.
+    #[must_use]
+    pub fn present_clear(&self, window: WindowId, gpu: &GpuContext) -> bool {
+        self.rows
+            .iter()
+            .find(|row| row.window == window)
+            .is_some_and(|row| row.surface.present(gpu).is_ok())
+    }
+
     /// Presents one already-built frame to every attached surface.
     ///
     /// `gpu` selects the route exactly as the primary present does: `Some`

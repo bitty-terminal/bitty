@@ -5782,6 +5782,25 @@ impl TerminalApp {
         })
     }
 
+    /// Whether newly created windows start hidden until their first themed
+    /// frame presents (`CTX-1945`, `bitty#3337`).
+    ///
+    /// Enabled on Windows only so DWM never displays an unpresented white HWND
+    /// while GPU attach, shader compilation, or shell startup runs. Non-Windows
+    /// targets (especially Wayland `xdg_toplevel`) keep immediate visibility so
+    /// the compositor maps the surface and delivers `Resized`.
+    pub(crate) const fn defer_initial_window_visibility() -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    /// Whether `AboutToWait` should present a first frame before running the
+    /// deferred startup shell spawn (`CTX-1945`, `bitty#3337`).
+    pub(crate) fn should_present_before_deferred_spawn(&self) -> bool {
+        self.window.handle.is_some()
+            && self.presented_frames == 0
+            && self.pending_startup_spawn.is_some()
+    }
+
     /// [`WindowConfig`] for a window this app asks the platform to create.
     ///
     /// The startup window and every `new_window` request build their config
@@ -5794,7 +5813,7 @@ impl TerminalApp {
             .with_opacity(self.window.opacity)
             .with_blur_radius(self.window.blur_radius)
             .with_titlebar_colors(self.active_titlebar_colors())
-            .with_visible(true)
+            .with_visible(!Self::defer_initial_window_visibility())
     }
 
     /// Latches one `new_window` request, naming why a request is refused
@@ -6018,6 +6037,14 @@ impl TerminalApp {
                         .and_then(|row| row.surface.clone())
                         .map(|target| self.attach_secondary_surface(id, &target))
                         .unwrap_or(false);
+                    if Self::defer_initial_window_visibility() {
+                        if attached {
+                            let _ = self.runtime.borrow().present_window_clear(id);
+                        }
+                        if let Some(row) = self.windows.get(id) {
+                            row.handle.set_visible(true);
+                        }
+                    }
                     if let Some(row) = self.windows.get(id) {
                         // Read the admitted row back through its identity: the
                         // log names the registry key, the payload's own window
@@ -7168,6 +7195,17 @@ impl TerminalApp {
                                     self.runtime.borrow().leaf_count()
                                 )
                             });
+                            if Self::defer_initial_window_visibility() {
+                                let presented = self.drive_tick().is_some();
+                                if !presented && self.runtime.borrow().has_gpu() {
+                                    let _ = self.runtime.borrow().present_initial_clear();
+                                }
+                                // Always reveal even if GPU attach or initial present failed so the
+                                // window is never stranded invisible.
+                                if let Some(win) = self.window.handle.as_ref() {
+                                    win.set_visible(true);
+                                }
+                            }
                         }
                         Err(err) => {
                             crate::logging::warn(|| {
@@ -7305,6 +7343,11 @@ impl TerminalApp {
                 // CTX-1719: the window's first grid is committed by now, so
                 // this is the earliest point where the deferred startup PTYs
                 // can be created at the size the painter shows.
+                if self.should_present_before_deferred_spawn() && self.drive_tick().is_some() {
+                    if let Some(win) = self.window.handle.as_ref() {
+                        win.request_redraw();
+                    }
+                }
                 self.spawn_deferred_startup_shells();
                 self.watchdog_phase(Phase::PtyPump);
                 self.poll_pty_pump();

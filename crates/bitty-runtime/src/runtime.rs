@@ -3147,8 +3147,9 @@ impl Runtime {
         // Headless fallback remains if gpu later fails present (caller may
         // detach).
         // CTX-0355: the app constructs the real-GPU surface; install the
-        // resolved palette so its clear color matches the renderer.
-        surface.set_theme_palette(self.config.theme);
+        // live palette (preserving any active OSC 4/10/11 overrides, matching
+        // `attach_gpu_async` and `attach_window_surface`).
+        surface.set_theme_palette(self.surface.theme_palette());
         self.shutdown_presenter();
         self.surface = surface;
         self.gpu = Some(gpu);
@@ -3494,6 +3495,30 @@ impl Runtime {
         self.abandoned_workers_alive = 0;
         self.abandoned_check_at = None;
         self.pending_full_redraw = true;
+    }
+
+    /// Presents a single theme-colored clear frame on the primary real-GPU
+    /// surface (`CTX-1945`, `bitty#3337`).
+    ///
+    /// Returns `true` when an owned GPU context and non-headless surface are
+    /// present and `Surface::present` succeeded. Fail-soft otherwise.
+    #[must_use]
+    pub fn present_initial_clear(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| !self.surface.is_headless() && self.surface.present(gpu).is_ok())
+    }
+
+    /// Presents a single theme-colored clear frame on an attached secondary
+    /// window surface (`CTX-1945`, `bitty#3337`).
+    ///
+    /// Returns `true` when an owned GPU context and the secondary surface
+    /// exist and `Surface::present` succeeded. Fail-soft otherwise.
+    #[must_use]
+    pub fn present_window_clear(&self, window: bitty_platform::WindowId) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| self.window_surfaces.present_clear(window, gpu))
     }
 
     /// Whether a real GPU surface is attached and able to present.
@@ -5086,4 +5111,23 @@ impl Runtime {
     // ------------------------------------------------------------------
     // Per-pane shell sessions (CTX-0176)
     // ------------------------------------------------------------------
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn present_initial_clear_returns_false_without_owned_gpu() {
+        let rt = Runtime::with_defaults().expect("headless runtime builds");
+        assert!(!rt.has_gpu());
+        assert!(!rt.present_initial_clear());
+    }
+
+    #[test]
+    fn present_window_clear_returns_false_without_owned_gpu() {
+        let rt = Runtime::with_defaults().expect("headless runtime builds");
+        assert!(!rt.has_gpu());
+        assert!(!rt.present_window_clear(bitty_platform::WindowId::from_raw_public(2)));
+    }
 }

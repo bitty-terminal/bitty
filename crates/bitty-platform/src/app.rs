@@ -471,6 +471,15 @@ impl WindowHandle {
         transparent
     }
 
+    /// Shows or hides this window (`CTX-1945`, `bitty#3337`).
+    ///
+    /// Wraps `winit`'s `Window::set_visible`. On Windows, newly created windows
+    /// start hidden so inner size, DWM titlebar colors, GPU attach, and the
+    /// first theme-colored frame present complete before DWM reveals the HWND.
+    pub fn set_visible(&self, visible: bool) {
+        self.window.set_visible(visible);
+    }
+
     /// Live-applies native OS titlebar background and text colors (`CTX-1942`,
     /// `bitty#3331`).
     ///
@@ -698,6 +707,12 @@ impl WindowConfig {
     pub fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
+    }
+
+    /// Whether the window is initially visible (`CTX-1945`, `bitty#3337`).
+    #[must_use]
+    pub fn visible(&self) -> bool {
+        self.visible
     }
 
     /// Sets the window opacity (CTX-0223 `window.opacity`).
@@ -1446,6 +1461,8 @@ mod tests {
         assert_eq!(WindowConfig::default().opacity(), 1.0);
         assert!(!WindowConfig::default().is_transparent());
         assert_eq!(WindowConfig::default().titlebar_colors(), None);
+        assert!(WindowConfig::new().visible());
+        assert!(!WindowConfig::new().with_visible(false).visible());
         assert!(config.is_transparent());
     }
 

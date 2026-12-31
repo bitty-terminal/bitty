@@ -6970,6 +6970,48 @@ fn startup_window_config_attaches_embedded_window_icon() {
     );
 }
 
+#[test]
+fn window_config_defers_visibility_only_on_windows() {
+    let rt = bitty_runtime::Runtime::with_defaults().expect("runtime builds");
+    let app = TerminalApp::with_theme(
+        rt,
+        bitty_config::theme::DEFAULT_THEME_NAME,
+        "default",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    assert_eq!(
+        TerminalApp::defer_initial_window_visibility(),
+        cfg!(target_os = "windows")
+    );
+    assert_eq!(
+        app.window_config().visible(),
+        !TerminalApp::defer_initial_window_visibility()
+    );
+}
+
+#[test]
+fn should_present_before_deferred_spawn_gates_on_window_and_first_frame() {
+    let rt = bitty_runtime::Runtime::with_defaults().expect("runtime builds");
+    let mut app = TerminalApp::with_theme(
+        rt,
+        bitty_config::theme::DEFAULT_THEME_NAME,
+        "default",
+        Vec::new(),
+        SpawnSpec::default(),
+    );
+    // Headless (no window handle) never triggers the pre-spawn present.
+    assert!(!app.should_present_before_deferred_spawn());
+    app.defer_startup_shells(false);
+    assert!(!app.should_present_before_deferred_spawn());
+    // With pending_startup_spawn cleared and/or after the first frame it stays false.
+    app.pending_startup_spawn = None;
+    assert!(!app.should_present_before_deferred_spawn());
+    app.defer_startup_shells(false);
+    app.presented_frames = 1;
+    assert!(!app.should_present_before_deferred_spawn());
+}
+
 struct RecordingTitlebarSink {
     applied: std::rc::Rc<std::cell::RefCell<Vec<bitty_platform::TitlebarColors>>>,
 }
